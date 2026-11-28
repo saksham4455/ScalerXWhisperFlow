@@ -1,15 +1,34 @@
 import asyncio
+import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Dict
 from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
 
 from config import settings
 from schemas import NgoAlertPayload, TurnRequest, TurnResponse
 from services.agents import run_cover_agent, run_silent_decoder
 from state_machine import SessionRecord, transition
+
+timing_context: ContextVar[dict] = ContextVar("timing_context", default=None)
+
+
+class TimingHelper:
+    @staticmethod
+    def record(stage: str, duration_ms: float) -> None:
+        ctx = timing_context.get()
+        if ctx is not None:
+            ctx[stage] = duration_ms
+
+    @staticmethod
+    def get(stage: str) -> float:
+        ctx = timing_context.get()
+        return ctx.get(stage, 0.0) if ctx else 0.0
 
 
 app = FastAPI(title="Rasoi Radio API", version="0.1.0")
@@ -20,6 +39,40 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def request_timing_middleware(request: Request, call_next):
+    timings = {"stt_ms": 0.0, "llm_ms": 0.0, "tts_ms": 0.0}
+    token = timing_context.set(timings)
+
+    request.state.stt_ms = 0.0
+    request.state.llm_ms = 0.0
+    request.state.tts_ms = 0.0
+    request.state.total_ms = 0.0
+    request.state.timing_helper = TimingHelper
+
+    start = time.perf_counter()
+    try:
+        response: Response = await call_next(request)
+        return response
+    finally:
+        total_ms = (time.perf_counter() - start) * 1000.0
+
+        if request.url.path in ("/api/turn", "/api/audio-turn") and timings["llm_ms"] == 0.0:
+            timings["llm_ms"] = max(0.0, total_ms - timings["stt_ms"] - timings["tts_ms"])
+
+        stt_ms = timings.get("stt_ms", 0.0)
+        llm_ms = timings.get("llm_ms", 0.0)
+        tts_ms = timings.get("tts_ms", 0.0)
+
+        request.state.stt_ms = stt_ms
+        request.state.llm_ms = llm_ms
+        request.state.tts_ms = tts_ms
+        request.state.total_ms = total_ms
+
+        print(f"STT {stt_ms:.1f} ms | LLM {llm_ms:.1f} ms | TTS {tts_ms:.1f} ms | Total {total_ms:.1f} ms")
+        timing_context.reset(token)
 
 sessions: Dict[str, SessionRecord] = {}
 
