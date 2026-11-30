@@ -1,8 +1,10 @@
 const phrases = [
   "he won't eat without jeera",
+  "the flame is too high",
+  "the tadka is burning",
   "make it less spicy today",
-  "sweet kheer",
-  "the pressure cooker is broken",
+  "two spoons of haldi",
+  "sweet kheer instead",
 ];
 
 export default function TapFallback({ open, onSelect }) {

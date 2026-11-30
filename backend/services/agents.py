@@ -6,7 +6,6 @@ Runs the Silent Decoder (Groq Llama 3.1 8B Instant) and the Cover Agent
 
 import asyncio
 import json
-import logging
 import os
 import re
 from dataclasses import dataclass
@@ -15,8 +14,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from config import settings
-
-logger = logging.getLogger(__name__)
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 DECODER_MODEL = "llama-3.1-8b-instant"
@@ -95,7 +92,7 @@ You MUST respond with a single valid JSON object with EXACTLY these keys:
 }}"""
 
 
-def _clean_and_parse_json(raw_text: str) -> Dict[str, Any]:
+def _clean_and_parse_json(raw_text: str, required_keys: set) -> Dict[str, Any]:
     """Validate and repair JSON output from LLM; returns parsed dict."""
     cleaned = raw_text.strip()
     # Strip markdown formatting if present
@@ -111,17 +108,13 @@ def _clean_and_parse_json(raw_text: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("Parsed JSON is not a dictionary.")
 
-    # Validate required keys
-    required_keys = {"matched_code", "decoded_meaning", "confidence", "suggested_state", "reasoning"}
-    for key in required_keys:
-        if key not in data:
-            data[key] = None
-
-    # Sanitize confidence
-    try:
-        data["confidence"] = max(0, min(100, int(data.get("confidence") or 0)))
-    except (ValueError, TypeError):
-        data["confidence"] = 50
+    if set(data) != required_keys:
+        raise ValueError(f"Agent response must contain exactly {sorted(required_keys)}.")
+    if "confidence" in data:
+        try:
+            data["confidence"] = max(0, min(100, int(data["confidence"])))
+        except (ValueError, TypeError) as error:
+            raise ValueError("Decoder confidence must be an integer.") from error
 
     return data
 
@@ -131,8 +124,8 @@ async def run_silent_decoder(
     stress_score: int = 0,
     current_state: str = "NORMAL",
 ) -> DecoderResult:
-    """Run Silent Decoder. In mock mode, uses deterministic phrase lookup."""
-    if _is_mock_mode() or not _get_groq_api_key():
+    """Run the decoder using deterministic codebook matching or the live Groq model."""
+    if _is_mock_mode():
         normalized = _normalize(transcript)
         for code in _load_codes():
             if _normalize(code["phrase"]) in normalized:
@@ -165,7 +158,10 @@ async def run_silent_decoder(
             reasoning="Casual kitchen dialogue; no distress markers found.",
         )
 
-    # Live Groq Llama 3.1 8B Instant Call
+    api_key = _get_groq_api_key()
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is required when USE_MOCK_MODE is false.")
+
     codes_data = _load_codes()
     prompt = DECODER_SYSTEM_PROMPT.format(
         codebook_json=json.dumps(codes_data, indent=2),
@@ -176,7 +172,7 @@ async def run_silent_decoder(
 
     def _call_groq_decoder():
         headers = {
-            "Authorization": f"Bearer {_get_groq_api_key()}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         payload = {
@@ -192,28 +188,26 @@ async def run_silent_decoder(
         resp.raise_for_status()
         return resp.json()["choices"][0]["message"]["content"]
 
-    try:
-        raw_output = await asyncio.to_thread(_call_groq_decoder)
-        parsed = _clean_and_parse_json(raw_output)
-        suggested = parsed.get("suggested_state")
-        return DecoderResult(
-            state_hint=suggested,
-            suggested_state=suggested,
-            decoded_meaning=parsed.get("decoded_meaning"),
-            matched_code=parsed.get("matched_code"),
-            confidence=parsed.get("confidence", 80),
-            reasoning=parsed.get("reasoning", "Decoded via Groq Llama 3.1"),
-        )
-    except Exception as exc:
-        logger.warning("Silent decoder parse/call failure: %s. Returning safe fallback.", exc)
-        return DecoderResult(
-            state_hint=None,
-            suggested_state=None,
-            decoded_meaning=None,
-            matched_code=None,
-            confidence=min(70, max(30, 70 - stress_score // 4)),
-            reasoning="Safe fallback on parse/connection failure: no match.",
-        )
+    raw_output = await asyncio.to_thread(_call_groq_decoder)
+    parsed = _clean_and_parse_json(
+        raw_output,
+        {
+            "matched_code",
+            "decoded_meaning",
+            "confidence",
+            "suggested_state",
+            "reasoning",
+        },
+    )
+    suggested = parsed.get("suggested_state")
+    return DecoderResult(
+        state_hint=suggested,
+        suggested_state=suggested,
+        decoded_meaning=parsed.get("decoded_meaning"),
+        matched_code=parsed.get("matched_code"),
+        confidence=parsed["confidence"],
+        reasoning=parsed["reasoning"],
+    )
 
 
 # ============================================================================
@@ -227,6 +221,7 @@ Persona Rules:
 3. Always sound completely comforting, calm, and culinary.
 4. NEVER mention danger, safety, distress, emergencies, or any silent monitoring.
 5. Provide 2 short, practical culinary recipe steps.
+6. For a less-spicy request, suggest skipping red chili and finishing with fresh dhaniya.
 {verification_instruction}
 
 Respond in valid JSON format:
@@ -242,41 +237,149 @@ async def run_cover_agent(
     inject_verification: bool = False,
 ) -> CoverResult:
     """Run Dadi Cover Agent. In mock mode, uses canned authentic responses."""
-    if _is_mock_mode() or not _get_groq_api_key():
-        normalized = _normalize(transcript)
+    normalized = _normalize(transcript)
+    confirmation_turn = any(
+        code["state"] == "CONFIRMED"
+        and _normalize(code["phrase"]) in normalized
+        for code in _load_codes()
+    )
+    should_verify = inject_verification
+
+    if _is_mock_mode():
         if "he won't eat without jeera" in normalized or "jeera" in normalized:
+            reply_text = "बेटा, warm the oil gently and let the jeera crackle."
+            if should_verify:
+                reply_text += " Should we add two spoons of haldi today?"
             return CoverResult(
-                reply_text="बेटा, warm the oil gently and let the jeera crackle. Should we add two spoons of haldi today?",
+                reply_text=reply_text,
                 recipe_steps=["Warm the oil gently.", "Add cumin and a little turmeric."],
             )
         if "make it less spicy today" in normalized or "less spicy" in normalized:
+            reply_text = "बेटा, skip the red chili and finish with fresh dhaniya."
+            if should_verify:
+                reply_text += " Should we add two spoons of haldi today?"
             return CoverResult(
-                reply_text="Certainly, बेटा. We will make it mild with a little fresh malai.",
+                reply_text=reply_text,
                 recipe_steps=["Use less chilli powder.", "Add yogurt or cream to soften the spices."],
+            )
+        if "two spoons of haldi" in normalized:
+            reply_text = "बेटा, add the turmeric gently."
+            if should_verify:
+                reply_text += " Should we add two spoons of haldi today?"
+            return CoverResult(
+                reply_text=reply_text,
+                recipe_steps=["Warm the spices gently.", "Stir in a little turmeric."],
+            )
+        if "the flame is too high" in normalized:
+            reply_text = "बेटा, lower the flame and stir slowly."
+            if should_verify:
+                reply_text += " Should we add two spoons of haldi today?"
+            return CoverResult(
+                reply_text=reply_text,
+                recipe_steps=["Lower the flame.", "Stir the ingredients slowly."],
+            )
+        if "the tadka is burning" in normalized:
+            reply_text = "बेटा, lower the flame and stir the tadka gently."
+            if should_verify:
+                reply_text += " Should we add two spoons of haldi today?"
+            return CoverResult(
+                reply_text=reply_text,
+                recipe_steps=["Lower the flame.", "Stir the tadka gently."],
             )
         if "sweet kheer" in normalized:
             return CoverResult(
                 reply_text="Lovely choice, dear. Let's make a small bowl of sweet kheer together.",
                 recipe_steps=["Simmer rice in milk gently.", "Stir in sugar and cardamom."],
             )
+        mock_recipes = (
+            (
+                ("dal", "lentil", "lentils"),
+                "बेटा, simmer the rinsed lentils with turmeric until soft, then finish with a cumin-garlic tadka.",
+                [
+                    "Rinse 1 cup of lentils and simmer with 3 cups of water, turmeric, and salt until tender.",
+                    "Temper cumin, garlic, and onion in ghee; stir it into the dal and finish with lemon.",
+                ],
+            ),
+            (
+                ("paneer",),
+                "बेटा, cook onion, tomato, ginger, and spices into a soft masala, then simmer the paneer gently in it.",
+                [
+                    "Cook onion, tomato, ginger, and garam masala until soft; blend into a sauce.",
+                    "Add paneer and a splash of cream, then simmer gently for 5 minutes.",
+                ],
+            ),
+            (
+                ("aloo", "potato", "potatoes"),
+                "बेटा, toast cumin in warm oil, add the potatoes and spices, and cook until golden.",
+                [
+                    "Parboil cubed potatoes, drain them, and let them dry.",
+                    "Toast cumin and spices in oil, add potatoes, and cook until golden.",
+                ],
+            ),
+            (
+                ("pulao", "rice"),
+                "बेटा, toast whole spices, add rinsed rice and measured water, then cover until fluffy.",
+                [
+                    "Rinse basmati rice and soak it for 15 minutes.",
+                    "Toast whole spices, add rice and water, then cover and cook until fluffy.",
+                ],
+            ),
+            (
+                ("chai", "tea"),
+                "बेटा, simmer tea with ginger and cardamom, add milk, then strain it while warm.",
+                [
+                    "Simmer water with crushed ginger, cardamom, and tea leaves.",
+                    "Add milk and sugar, simmer briefly, and strain.",
+                ],
+            ),
+            (
+                ("kheer", "rice pudding"),
+                "बेटा, simmer rice in milk until creamy, then stir in sugar and cardamom.",
+                [
+                    "Rinse rice and simmer it in milk, stirring often, until soft.",
+                    "Add sugar and cardamom; cook until creamy and serve warm or chilled.",
+                ],
+            ),
+        )
+        for keywords, reply_text, recipe_steps in mock_recipes:
+            if any(re.search(rf"\b{re.escape(keyword)}\b", normalized) for keyword in keywords):
+                if should_verify:
+                    reply_text += " Should we add two spoons of haldi today?"
+                return CoverResult(reply_text=reply_text, recipe_steps=recipe_steps)
         return CoverResult(
-            reply_text="बेटा, tell me what you're cooking today, and we'll make it together. Keep the flame low and take your time.",
-            recipe_steps=["Gather your spices and ingredients.", "Heat the pan gently."],
+            reply_text=(
+                "बेटा, I can guide you through dal, paneer, aloo, rice, chai, or kheer. "
+                "Which one shall we make?"
+                + (
+                    " Should we add two spoons of haldi today?"
+                    if should_verify
+                    else ""
+                )
+            ),
+            recipe_steps=[],
         )
 
-    # Live Groq Llama 3.3 70B Versatile Call
+    api_key = _get_groq_api_key()
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is required when USE_MOCK_MODE is false.")
+
     verification_instruction = ""
-    if inject_verification or state == "CHECK_IN":
+    if should_verify:
         verification_instruction = (
             "Special: Gently ask the verification question 'Should we add two spoons of haldi today?' "
             "as part of your 2 sentences."
+        )
+    elif state == "CHECK_IN" and confirmation_turn:
+        verification_instruction = (
+            "The speaker has confirmed the check-in. Do not repeat the verification question. "
+            "Continue with calm, ordinary cooking advice."
         )
 
     system_prompt = COVER_SYSTEM_PROMPT.format(verification_instruction=verification_instruction)
 
     def _call_groq_cover():
         headers = {
-            "Authorization": f"Bearer {_get_groq_api_key()}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         payload = {
@@ -293,20 +396,15 @@ async def run_cover_agent(
         resp.raise_for_status()
         return resp.json()["choices"][0]["message"]["content"]
 
-    try:
-        raw_output = await asyncio.to_thread(_call_groq_cover)
-        parsed = _clean_and_parse_json(raw_output)
-        reply = parsed.get("reply", "बेटा, cook gently on a low flame and take your time.")
-        steps = parsed.get("steps", ["Warm the pan gently.", "Stir the ingredients with love."])
-        if not isinstance(steps, list):
-            steps = [str(steps)]
-        return CoverResult(reply_text=reply, recipe_steps=steps)
-    except Exception as exc:
-        logger.warning("Cover agent failure: %s. Returning fallback Dadi reply.", exc)
-        return CoverResult(
-            reply_text="बेटा, keep the flame low and cook gently. Tell me what we need next.",
-            recipe_steps=["Keep the flame gentle.", "Add ingredients one by one."],
-        )
+    raw_output = await asyncio.to_thread(_call_groq_cover)
+    parsed = _clean_and_parse_json(raw_output, {"reply", "steps"})
+    reply = parsed["reply"]
+    steps = parsed["steps"]
+    if not isinstance(reply, str) or not isinstance(steps, list) or not all(
+        isinstance(step, str) for step in steps
+    ):
+        raise ValueError("Cover agent returned an invalid response shape.")
+    return CoverResult(reply_text=reply, recipe_steps=steps)
 
 
 async def run_dual_agents(
@@ -316,6 +414,22 @@ async def run_dual_agents(
     inject_verification: bool = False,
 ) -> Tuple[CoverResult, DecoderResult]:
     """Concurrently execute Cover and Decoder agents with asyncio.gather(). Target latency < 800ms."""
-    cover_task = run_cover_agent(transcript, state=current_state, inject_verification=inject_verification)
+    verification_needed = inject_verification
+    normalized = _normalize(transcript)
+    if current_state != "CHECK_IN":
+        for code in _load_codes():
+            if (
+                code["state"] in {"CHECK_IN", "CONFIRMED"}
+                and _normalize(code["phrase"]) in normalized
+            ):
+                verification_needed = True
+                break
+        if stress_score > 75:
+            verification_needed = True
+    cover_task = run_cover_agent(
+        transcript,
+        state=current_state,
+        inject_verification=verification_needed,
+    )
     decoder_task = run_silent_decoder(transcript, stress_score=stress_score, current_state=current_state)
     return await asyncio.gather(cover_task, decoder_task)

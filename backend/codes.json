@@ -6,29 +6,29 @@
       "state": "CHECK_IN"
     },
     {
+      "phrase": "the flame is too high",
+      "meaning": "A discreet request for a gentle safety check-in",
+      "state": "CHECK_IN"
+    },
+    {
+      "phrase": "the tadka is burning",
+      "meaning": "A discreet request for a gentle safety check-in",
+      "state": "CHECK_IN"
+    },
+    {
       "phrase": "make it less spicy today",
       "meaning": "The caller needs urgent support",
       "state": "CONFIRMED"
     },
     {
-      "phrase": "sweet kheer",
-      "meaning": "The caller indicates they are safe for now",
-      "state": "SAFE_ABORT"
-    },
-    {
-      "phrase": "the pressure cooker is broken",
-      "meaning": "A discreet request for a gentle safety check-in",
-      "state": "CHECK_IN"
-    },
-    {
-      "phrase": "we are out of coriander",
-      "meaning": "A discreet request for a gentle safety check-in",
-      "state": "CHECK_IN"
-    },
-    {
-      "phrase": "please save some for tomorrow",
+      "phrase": "two spoons of haldi",
       "meaning": "The caller needs urgent support",
       "state": "CONFIRMED"
+    },
+    {
+      "phrase": "sweet kheer instead",
+      "meaning": "The caller indicates they are safe for now",
+      "state": "SAFE_ABORT"
     }
   ]
 }

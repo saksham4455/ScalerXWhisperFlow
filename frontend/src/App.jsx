@@ -1,12 +1,57 @@
 import { useEffect, useState } from "react";
 import { Route, Routes, useLocation } from "react-router-dom";
+import { API_BASE_URL } from "./config/api";
 import CoverView from "./components/CoverView";
 import NgoDashboard from "./components/NgoDashboard";
+
+const HEALTH_PING_INTERVAL_MS = 5 * 60 * 1000;
+
+function CoverExperience({ splitScreen, tapFallbackOpen, setTapFallbackOpen }) {
+  return (
+    <div className={splitScreen ? "grid min-h-screen grid-cols-2" : "min-h-screen"}>
+      <div className={splitScreen ? "min-h-screen overflow-auto border-r border-stone-300" : ""}>
+        <CoverView
+          fallbackOpen={tapFallbackOpen}
+          onMicrophoneUnavailable={() => setTapFallbackOpen(true)}
+          onDismissFallback={() => setTapFallbackOpen(false)}
+        />
+      </div>
+      <div
+        hidden={!splitScreen}
+        className={splitScreen ? "min-h-screen overflow-auto" : ""}
+      >
+        <NgoDashboard embedded visible={splitScreen} />
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
   const [splitScreen, setSplitScreen] = useState(false);
   const [tapFallbackOpen, setTapFallbackOpen] = useState(false);
   const location = useLocation();
+
+  useEffect(() => {
+    async function pingBackend() {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const response = await fetch(`${API_BASE_URL}/health`, { cache: "no-store" });
+        if (!response.ok) {
+          throw new Error(`Health check failed (${response.status}).`);
+        }
+      } catch (error) {
+        console.error("Could not reach the backend health endpoint.", error);
+      }
+    }
+
+    pingBackend();
+    const interval = window.setInterval(pingBackend, HEALTH_PING_INTERVAL_MS);
+    document.addEventListener("visibilitychange", pingBackend);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", pingBackend);
+    };
+  }, []);
 
   useEffect(() => {
     function onKeyDown(event) {
@@ -26,24 +71,29 @@ export default function App() {
 
   useEffect(() => setSplitScreen(false), [location.pathname]);
 
-  if (splitScreen) {
-    return (
-      <main className="grid min-h-screen grid-cols-2">
-        <div className="min-h-screen overflow-auto border-r border-stone-300">
-          <CoverView fallbackOpen={tapFallbackOpen} />
-        </div>
-        <div className="min-h-screen overflow-auto">
-          <NgoDashboard embedded />
-        </div>
-      </main>
-    );
-  }
-
   return (
     <Routes>
-      <Route path="/" element={<CoverView fallbackOpen={tapFallbackOpen} />} />
+      <Route
+        path="/"
+        element={(
+          <CoverExperience
+            splitScreen={splitScreen}
+            tapFallbackOpen={tapFallbackOpen}
+            setTapFallbackOpen={setTapFallbackOpen}
+          />
+        )}
+      />
       <Route path="/ngo" element={<NgoDashboard />} />
-      <Route path="*" element={<CoverView fallbackOpen={tapFallbackOpen} />} />
+      <Route
+        path="*"
+        element={(
+          <CoverExperience
+            splitScreen={splitScreen}
+            tapFallbackOpen={tapFallbackOpen}
+            setTapFallbackOpen={setTapFallbackOpen}
+          />
+        )}
+      />
     </Routes>
   );
 }

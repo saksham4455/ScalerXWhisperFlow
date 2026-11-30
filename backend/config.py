@@ -14,6 +14,21 @@ def _read_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _read_cors_origins() -> List[str]:
+    configured_origins = (
+        os.getenv(
+            "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+        )
+        + ","
+        + os.getenv("FRONTEND_ORIGIN", "")
+    )
+    return list(dict.fromkeys(
+        origin.strip()
+        for origin in configured_origins.split(",")
+        if origin.strip()
+    ))
+
+
 @dataclass(frozen=True)
 class Settings:
     use_mock_mode: bool
@@ -28,13 +43,7 @@ settings = Settings(
     use_mock_mode=_read_bool("USE_MOCK_MODE", True),
     host=os.getenv("HOST", "127.0.0.1"),
     port=int(os.getenv("PORT", "8000")),
-    cors_origins=[
-        origin.strip()
-        for origin in os.getenv(
-            "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-        ).split(",")
-        if origin.strip()
-    ],
+    cors_origins=_read_cors_origins(),
     groq_api_key=os.getenv("GROQ_API_KEY", ""),
     sarvam_api_key=os.getenv("SARVAM_API_KEY", ""),
 )

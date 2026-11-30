@@ -32,6 +32,14 @@ class TurnResponse(BaseModel):
         extra = "forbid"
 
 
+class AudioTurnResponse(TurnResponse):
+    transcript: str
+    stress_score: int = Field(ge=0, le=100)
+    transcription_provider: str
+    transcription_confidence: Optional[float] = None
+    needs_reprompt: bool = False
+
+
 class NgoAlertPayload(BaseModel):
     session_id: str
     timestamp: str
