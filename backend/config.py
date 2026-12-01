@@ -37,6 +37,11 @@ class Settings:
     cors_origins: List[str]
     groq_api_key: str
     sarvam_api_key: str
+    groq_decoder_model: str
+    groq_cover_model: str
+    stress_check_in_threshold: int
+    stress_confirmed_threshold: int
+    required_high_stress_turns: int
 
 
 settings = Settings(
@@ -46,4 +51,9 @@ settings = Settings(
     cors_origins=_read_cors_origins(),
     groq_api_key=os.getenv("GROQ_API_KEY", ""),
     sarvam_api_key=os.getenv("SARVAM_API_KEY", ""),
+    groq_decoder_model=os.getenv("GROQ_DECODER_MODEL", "openai/gpt-oss-20b"),
+    groq_cover_model=os.getenv("GROQ_COVER_MODEL", "openai/gpt-oss-120b"),
+    stress_check_in_threshold=int(os.getenv("STRESS_CHECK_IN_THRESHOLD", "75")),
+    stress_confirmed_threshold=int(os.getenv("STRESS_CONFIRMED_THRESHOLD", "80")),
+    required_high_stress_turns=int(os.getenv("REQUIRED_HIGH_STRESS_TURNS", "2")),
 )

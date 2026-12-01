@@ -2,11 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   calculateStressMetrics,
+  composeSpokenResponse,
   detectSilence,
   getStressScore,
   registerDadiAudioElement,
   startMicCapture,
 } from "../src/services/audioEngine.js";
+
+test("composes the reply and every recipe step for speech", () => {
+  assert.equal(
+    composeSpokenResponse("Warm the pan.", ["Add spices.", "Simmer gently."]),
+    "Warm the pan. Step 1: Add spices. Step 2: Simmer gently.",
+  );
+});
 
 test("detects empty and quiet samples as silence", () => {
   assert.equal(detectSilence([]), true);
@@ -24,9 +32,10 @@ test("returns a bounded stress score and handles empty frames", () => {
 });
 
 test("measures internal pauses and computes speaking pace from word count", () => {
-  const frames = [0, 0.1, 0.12, 0.001, 0.11, 0, 0];
-  const metrics = calculateStressMetrics(frames, 0.35, 4);
+  const frames = [0, 0.1, 0.12, 0.001, 0.001, 0.001, 0.11, 0, 0];
+  const metrics = calculateStressMetrics(frames, 0.45, 4);
   assert.ok(metrics.pauseRatio > 0);
+  assert.ok(metrics.wordsPerSec > 0);
   assert.ok(metrics.speakingPaceWpm > 0);
   assert.ok(metrics.stressScore >= 0 && metrics.stressScore <= 100);
 });
@@ -36,7 +45,7 @@ test("does not count the trailing VAD silence as a speech pause", () => {
   assert.equal(metrics.pauseRatio, 0);
 });
 
-test("records WebM and stops 1.2 seconds after speech ends", async () => {
+test("records WebM and stops 1.3 seconds after speech ends without resetting paused audio", async () => {
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const originalWindow = globalThis.window;
   const originalRecorder = globalThis.MediaRecorder;
@@ -99,8 +108,8 @@ test("records WebM and stops 1.2 seconds after speech ends", async () => {
       createAnalyser() {
         return {
           fftSize: 8,
-          getFloatTimeDomainData(samples) {
-            samples.fill(hasSpeech ? 0.1 : 0);
+          getByteTimeDomainData(samples) {
+            samples.fill(hasSpeech ? 141 : 128);
           },
         };
       }
@@ -126,15 +135,15 @@ test("records WebM and stops 1.2 seconds after speech ends", async () => {
     now += 50;
     tick();
     hasSpeech = false;
-    for (let frame = 0; frame < 25; frame += 1) {
+    for (let frame = 0; frame < 27; frame += 1) {
       now += 50;
       tick();
     }
     const recording = await capture.finished;
     assert.equal(recording.speechDetected, true);
     assert.ok(recording.blob.size > 0);
-    assert.ok(audio.pauseCount >= 2);
-    assert.equal(audio.currentTime, 0);
+    assert.equal(audio.pauseCount, 1);
+    assert.equal(audio.currentTime, 9);
     assert.equal(tracksStopped, true);
   } finally {
     registerDadiAudioElement(null);

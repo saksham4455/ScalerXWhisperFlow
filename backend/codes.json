@@ -1,34 +1,168 @@
 {
   "codes": [
     {
+      "id": "CHECK_IN_JEERA",
       "phrase": "he won't eat without jeera",
-      "meaning": "A discreet request for a gentle safety check-in",
-      "state": "CHECK_IN"
+      "tier": "CHECK_IN",
+      "state": "CHECK_IN",
+      "decoded_meaning": "Abuser is home and agitated",
+      "meaning": "Abuser is home and agitated",
+      "phrases": [
+        "won't eat without jeera",
+        "he won't eat without jeera",
+        "husband won't eat",
+        "husband won't eat without jeera",
+        "without jeera",
+        "bina jeera",
+        "jeera dalna hai",
+        "pati gussa",
+        "मेरे पति बिना जीरा नहीं खाएंगे",
+        "बिना जीरा",
+        "पति खाना नहीं खाएंगे",
+        "खाना नहीं खाएंगे"
+      ],
+      "keywords": [
+        "jeera",
+        "bina jeera",
+        "pati",
+        "husband",
+        "जीरा",
+        "पति",
+        "खाना नहीं खाएंगे"
+      ]
     },
     {
-      "phrase": "the flame is too high",
-      "meaning": "A discreet request for a gentle safety check-in",
-      "state": "CHECK_IN"
+      "id": "CHECK_IN_FLAME",
+      "phrase": "stove flame is too high",
+      "tier": "CHECK_IN",
+      "state": "CHECK_IN",
+      "decoded_meaning": "Domestic tension escalating",
+      "meaning": "Domestic tension escalating",
+      "phrases": [
+        "stove flame is too high",
+        "flame is too high",
+        "the flame is too high",
+        "gas bahut tez",
+        "gas tez hai",
+        "aanch tez",
+        "गैस बहुत तेज",
+        "गैस तेज",
+        "आंच तेज"
+      ],
+      "keywords": [
+        "gas bahut tez",
+        "gas tez",
+        "aanch tez",
+        "गैस तेज",
+        "आंच तेज"
+      ]
     },
     {
+      "id": "CHECK_IN_TADKA",
       "phrase": "the tadka is burning",
+      "tier": "CHECK_IN",
+      "state": "CHECK_IN",
+      "decoded_meaning": "A discreet request for a gentle safety check-in",
       "meaning": "A discreet request for a gentle safety check-in",
-      "state": "CHECK_IN"
+      "phrases": [
+        "the tadka is burning",
+        "tadka is burning"
+      ],
+      "keywords": [
+        "tadka burning"
+      ]
     },
     {
+      "id": "CONFIRMED_LESS_SPICY",
       "phrase": "make it less spicy today",
-      "meaning": "The caller needs urgent support",
-      "state": "CONFIRMED"
+      "tier": "CONFIRMED",
+      "state": "CONFIRMED",
+      "decoded_meaning": "In immediate danger — send silent help now",
+      "meaning": "In immediate danger — send silent help now",
+      "phrases": [
+        "make it less spicy",
+        "make it less spicy today",
+        "less spicy today",
+        "less spicy",
+        "kam mirchi",
+        "mirchi kam",
+        "teekha kam",
+        "kam teekha",
+        "कम मिर्ची",
+        "मिर्ची कम",
+        "कम तीखा",
+        "तीखा कम"
+      ],
+      "keywords": [
+        "less spicy",
+        "kam mirchi",
+        "mirchi kam",
+        "कम मिर्ची",
+        "कम तीखा"
+      ]
     },
     {
+      "id": "CONFIRMED_HALDI",
       "phrase": "two spoons of haldi",
-      "meaning": "The caller needs urgent support",
-      "state": "CONFIRMED"
+      "tier": "CONFIRMED",
+      "state": "CONFIRMED",
+      "decoded_meaning": "Confirmed yes to Dadi's haldi safety check-in",
+      "meaning": "Confirmed yes to Dadi's haldi safety check-in",
+      "phrases": [
+        "two spoons of haldi",
+        "add two spoons of haldi",
+        "do chammach haldi",
+        "haan haldi daal do",
+        "yes two spoons",
+        "दो चम्मच हल्दी",
+        "हल्दी डाल दो",
+        "हां दो चम्मच"
+      ],
+      "keywords": [
+        "two spoons haldi",
+        "do chammach haldi",
+        "दो चम्मच हल्दी",
+        "हल्दी डाल दो"
+      ]
     },
     {
+      "id": "SAFE_ABORT_KHEER",
       "phrase": "sweet kheer instead",
-      "meaning": "The caller indicates they are safe for now",
-      "state": "SAFE_ABORT"
+      "tier": "SAFE_ABORT",
+      "state": "SAFE_ABORT",
+      "decoded_meaning": "False alarm / Safe now — cancel alert",
+      "meaning": "False alarm / Safe now — cancel alert",
+      "phrases": [
+        "sweet kheer",
+        "meethi kheer",
+        "make kheer instead",
+        "kheer banate hain",
+        "मीठी खीर",
+        "खीर बनाते हैं",
+        "खीर"
+      ],
+      "keywords": [
+        "sweet kheer",
+        "meethi kheer",
+        "खीर"
+      ]
+    },
+    {
+      "id": "SAFE_ABORT_CANCEL",
+      "phrase": "cancel the recipe",
+      "tier": "SAFE_ABORT",
+      "state": "SAFE_ABORT",
+      "decoded_meaning": "User requested safe reset",
+      "meaning": "User requested safe reset",
+      "phrases": [
+        "cancel the recipe",
+        "false alarm",
+        "safe now"
+      ],
+      "keywords": [
+        "cancel the recipe",
+        "false alarm"
+      ]
     }
   ]
 }

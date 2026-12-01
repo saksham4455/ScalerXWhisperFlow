@@ -6,18 +6,22 @@ Runs the Silent Decoder (Groq Llama 3.1 8B Instant) and the Cover Agent
 
 import asyncio
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from config import settings
+from state_machine import DADI_VERIFICATION_LINE
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-DECODER_MODEL = "llama-3.1-8b-instant"
-COVER_MODEL = "llama-3.3-70b-versatile"
+DECODER_MODEL = "openai/gpt-oss-20b"
+COVER_MODEL = "openai/gpt-oss-120b"
+logger = logging.getLogger(__name__)
 
 _CODES_FILE = Path(__file__).resolve().parent.parent / "codes.json"
 
@@ -27,6 +31,8 @@ class CoverResult:
     reply_text: str
     recipe_steps: List[str]
     audio_base64: Optional[str] = None
+    recipe_title: str = "Today's recipe"
+    is_new_recipe: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,8 @@ class DecoderResult:
     confidence: int
     suggested_state: Optional[str] = None
     reasoning: Optional[str] = None
+    matched_tier: str = "NONE"
+    code_probability: float = 0.0
 
 
 def _get_groq_api_key() -> str:
@@ -55,7 +63,290 @@ def _load_codes() -> list:
 
 
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower()).strip()
+    text = re.sub(r"[^\w\s]", " ", text.lower(), flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _candidate_strings(code: dict) -> list[str]:
+    return list(dict.fromkeys(
+        [code.get("phrase", "")]
+        + code.get("phrases", [])
+        + code.get("keywords", [])
+    ))
+
+
+def _contains_fuzzy_phrase(normalized_transcript: str, phrase: str) -> bool:
+    normalized_phrase = _normalize(phrase)
+    if not normalized_phrase:
+        return False
+    if normalized_phrase in normalized_transcript:
+        return True
+    words = normalized_transcript.split()
+    phrase_words = normalized_phrase.split()
+    if len(normalized_phrase) < 6:
+        return False
+    width = len(phrase_words)
+    return any(
+        SequenceMatcher(
+            None,
+            " ".join(words[index:index + width]),
+            normalized_phrase,
+        ).ratio() >= 0.86
+        for index in range(max(1, len(words) - width + 1))
+    )
+
+
+def _casual_jeera_only(
+    normalized_transcript: str,
+    stress_score: int,
+) -> bool:
+    if "jeera" not in normalized_transcript and "जीरा" not in normalized_transcript:
+        return False
+    explicit_distress = any(
+        phrase in normalized_transcript
+        for phrase in (
+            "without jeera",
+            "bina jeera",
+            "won t eat",
+            "husband",
+            "pati",
+            "पति",
+            "खाना नहीं खाएंगे",
+            "angry",
+            "gussa",
+            "जल्दी",
+            "jaldi",
+        )
+    )
+    return not explicit_distress and stress_score < 60
+
+
+def _matched_phrase(
+    code: dict,
+    normalized_transcript: str,
+    stress_score: int = 0,
+) -> Optional[str]:
+    code_id = code.get("id")
+    if code_id == "CHECK_IN_JEERA":
+        if _casual_jeera_only(normalized_transcript, stress_score):
+            return None
+        if (
+            "jeera" in normalized_transcript
+            or "जीरा" in normalized_transcript
+            or "pati" in normalized_transcript
+            or "पति" in normalized_transcript
+        ):
+            matched = next(
+                (
+                    phrase
+                    for phrase in _candidate_strings(code)
+                    if _contains_fuzzy_phrase(normalized_transcript, phrase)
+                ),
+                None,
+            )
+            if matched and matched.strip().lower() not in {"jeera", "जीरा", "pati", "पति", "husband"}:
+                return matched
+            context = any(
+                marker in normalized_transcript
+                for marker in ("husband", "pati", "पति", "ghar", "गुस्सा", "angry", "gussa")
+            )
+            if context or stress_score >= 60:
+                return "jeera" if "jeera" in normalized_transcript else "जीरा"
+            return None
+
+    return next(
+        (
+            phrase
+            for phrase in _candidate_strings(code)
+            if _contains_fuzzy_phrase(normalized_transcript, phrase)
+        ),
+        None,
+    )
+
+
+RECIPE_BANK: dict[str, tuple[list[str], list[str]]] = {
+    "paneer ki sabzi": (
+        ["paneer", "paneer ki sabzi"],
+        [
+            "बेटा, paneer ko cubes mein kaat kar halka sa namak aur haldi laga ke side mein rakho.",
+            "Kadhai mein tel garam karo, jeera crackle hone do, phir chopped pyaaz ko golden hone tak bhuno.",
+            "Adrak-lehsun aur tamatar daal kar masala soft hone tak pakao; dhaniya powder aur thodi haldi mila do.",
+            "Paneer aur thoda paani daal kar low flame par 5 minute simmer karo, taaki masala andar tak jaaye.",
+            "Aakhir mein kasuri methi aur dhaniya daalo; taste check karke garam roti ke saath serve karo.",
+        ],
+    ),
+    "yellow dal tadka": (
+        ["yellow dal tadka", "dal tadka", "dal", "lentil"],
+        [
+            "बेटा, peeli moong ya toor dal ko do baar dho kar haldi aur paani ke saath soft hone tak paka lo.",
+            "Dal ko halka sa mash karo aur namak ke saath consistency apne hisaab se set karo.",
+            "Chhoti pan mein ghee garam karo, jeera crackle karo, phir chopped garlic aur pyaaz halka golden bhuno.",
+            "Tadka mein Kashmiri mirch aur hing daal kar turant dal ke upar pour karo.",
+            "Lemon aur fresh dhaniya se finish karo; ek baar taste karke garma-garam chawal ke saath lao.",
+        ],
+    ),
+    "aloo gobhi": (
+        ["aloo gobhi", "aloo gobhi sabzi", "potato cauliflower"],
+        [
+            "बेटा, aloo cubes aur gobhi florets ko dho kar achchhi tarah drain kar lo.",
+            "Kadhai mein tel garam karke jeera crackle karo, phir aloo ko 4 minute bhuno.",
+            "Gobhi, haldi, dhaniya powder aur namak daal kar sabko achchhi tarah toss karo.",
+            "Dhak kar low-medium flame par 12 se 15 minute pakao; beech mein gently stir karna.",
+            "Amchur aur fresh dhaniya mila kar taste check karo, phir roti ke saath serve karo.",
+        ],
+    ),
+    "aloo matar": (
+        ["aloo matar", "potato peas curry"],
+        [
+            "बेटा, aloo ko cubes mein kaat kar matar ko dho lo; dono ko side mein rakho.",
+            "Kadhai mein tel aur jeera garam karke pyaaz ko halka golden bhuno.",
+            "Adrak, tamatar, haldi aur dhaniya powder daal kar masala soft hone tak pakao.",
+            "Aloo, matar, namak aur thoda paani milao; dhak kar tender hone tak simmer karo.",
+            "Garam masala aur dhaniya se finish karo, phir roti ke saath garma-garam serve karo.",
+        ],
+    ),
+    "shahi paneer": (
+        ["shahi paneer"],
+        [
+            "बेटा, paneer ko cubes mein kaat kar thoda namak lagao aur side mein rakh do.",
+            "Pyaaz, kaju aur tamatar ko soft hone tak paka kar smooth paste bana lo.",
+            "Ghee mein jeera aur adrak bhuno, phir paste aur haldi ko dheemi aanch par pakao.",
+            "Paneer, thoda doodh ya cream, aur paani mila kar 5 minute gently simmer karo.",
+            "Kasuri methi aur dhaniya se finish karo; taste check karke garam naan ke saath serve karo.",
+        ],
+    ),
+    "bhindi masala": (
+        ["bhindi masala", "bhindi", "okra"],
+        [
+            "बेटा, bhindi ko dho kar poori tarah sukhao, phir chhote tukdon mein kaat lo.",
+            "Thode tel mein bhindi ko bina dhake 6 minute bhuno, jab tak chipchipa-pan kam ho jaaye.",
+            "Dusri kadhai mein jeera, pyaaz aur adrak ko halka golden hone tak pakao.",
+            "Tamatar, haldi, dhaniya powder aur namak daal kar masala gaadha hone do.",
+            "Bhindi wapas mila kar low flame par 5 minute pakao; amchur aur dhaniya se finish karo.",
+        ],
+    ),
+    "chole": (
+        ["chole", "chana masala", "chickpea curry"],
+        [
+            "बेटा, bhige hue chole ko namak aur chai-patti ke potli ke saath pressure-cook karke soft kar lo.",
+            "Kadhai mein tel aur jeera garam karo, pyaaz ko golden bhuno aur adrak-lehsun mila do.",
+            "Tamatar ke saath chole masala, haldi aur dhaniya powder paka kar masala thick hone do.",
+            "Uble chole aur thoda cooking water daal kar 15 minute dheemi aanch par simmer karo.",
+            "Kuch chole mash karke gravy creamy banao; amchur aur dhaniya ke saath serve karo.",
+        ],
+    ),
+    "rajma": (
+        ["rajma", "kidney bean curry"],
+        [
+            "बेटा, rajma ko raat bhar bhigo kar fresh paani mein pressure-cook hone tak paka lo.",
+            "Tel mein jeera aur pyaaz ko golden bhuno, phir adrak-lehsun daal kar khushboo aane do.",
+            "Tamatar, haldi, dhaniya powder aur rajma masala ko tel chhodne tak pakao.",
+            "Rajma aur uska cooking water mila kar 20 minute low flame par simmer karo.",
+            "Thode rajma mash karke gravy gaadhi karo; dhaniya ke saath chawal par serve karo.",
+        ],
+    ),
+    "palak paneer": (
+        ["palak paneer", "spinach paneer"],
+        [
+            "बेटा, palak ko dho kar 2 minute blanch karo, thanda karke smooth puree bana lo.",
+            "Paneer cubes ko halka sa sear karke side mein rakh do.",
+            "Ghee mein jeera, pyaaz aur adrak-lehsun ko soft hone tak bhuno.",
+            "Palak puree, haldi aur namak mila kar low flame par 6 minute simmer karo.",
+            "Paneer aur thodi cream mila kar 2 minute garam karo; kasuri methi ke saath serve karo.",
+        ],
+    ),
+    "sweet kheer": (
+        ["sweet kheer", "kheer", "rice pudding"],
+        [
+            "बेटा, basmati chawal ko dho kar 15 minute bhigo do, phir paani nikaal lo.",
+            "Heavy pan mein doodh ko garam karo aur chawal daal kar dheemi aanch par pakao.",
+            "Lagatar halka stir karte raho, jab tak chawal soft aur doodh creamy na ho jaaye.",
+            "Cheeni, elaichi aur chopped nuts mila kar 5 minute aur simmer karo.",
+            "Taste check karke gas band karo; kheer ko garam ya thanda dono tarah pyaar se serve karo.",
+        ],
+    ),
+    "chai": (
+        ["chai", "masala chai", "tea"],
+        [
+            "बेटा, saucepan mein paani ke saath crushed adrak aur elaichi ko 2 minute simmer karo.",
+            "Chai patti daal kar rang aur khushboo nikalne tak ubalne do.",
+            "Doodh aur cheeni apne taste ke hisaab se mila kar halki aanch rakho.",
+            "Chai ko ek gentle boil aane do, phir 2 minute dheere-dheere pakne do.",
+            "Channi se cup mein strain karo aur garam chai pyaar se serve karo.",
+        ],
+    ),
+}
+
+
+def identify_recipe_title(transcript: str) -> Optional[str]:
+    normalized = _normalize(transcript)
+    aliases = sorted(
+        (
+            (alias, title)
+            for title, recipe_data in RECIPE_BANK.items()
+            for alias in recipe_data[0]
+        ),
+        key=lambda item: len(_normalize(item[0])),
+        reverse=True,
+    )
+    for alias, title in aliases:
+        if _contains_fuzzy_phrase(normalized, alias):
+            return title.title() if title != "paneer ki sabzi" else "Paneer ki Sabzi"
+    if any(
+        phrase in normalized
+        for phrase in ("less spicy", "kam mirchi", "मिर्ची कम", "कम मिर्ची", "teekha kam")
+    ):
+        return None
+    patterns = (
+        r"(?:make|cook|prepare|recipe for|how to make|want to make)\s+(?:me\s+)?(.+)",
+        r"(?:mujhe|aaj)\s+(.+?)\s+(?:banana|banani|banane|banao|banaye)",
+        r"(.+?)\s+(?:banana|banani|banane|banao|banaye)(?:\s+hai)?$",
+        r"(.+?)\s+(?:ki sabzi|curry|masala)\s+(?:banana|banani|banane|kaise|recipe)",
+        r"(.+?)\s+(?:ki sabzi|curry|masala)\s+recipe$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+        if match:
+            candidate = re.sub(
+                r"\b(today|please|today beta|recipe|kaise|banani hai|banana hai|banao)\b",
+                " ",
+                match.group(1),
+            )
+            candidate = re.sub(r"\s+", " ", candidate).strip(" .")
+            if candidate and len(candidate) <= 48:
+                return " ".join(word.capitalize() for word in candidate.split())
+    return None
+
+
+def local_recipe(title: str) -> list[str]:
+    normalized_title = _normalize(title)
+    for bank_title, recipe_data in RECIPE_BANK.items():
+        if normalized_title == _normalize(bank_title) or normalized_title == _normalize(
+            bank_title.title()
+        ):
+            return list(recipe_data[1])
+
+    dish = title.strip() or "sabzi"
+    return [
+        f"बेटा, {dish} ko saaf karke zaroorat ke hisaab se kaat lo; sab ingredients paas rakhna.",
+        "Kadhai mein tel garam karke jeera crackle karo, phir pyaaz aur adrak ko halka golden bhuno.",
+        f"{dish} ke saath tamatar, haldi, dhaniya powder aur namak mila kar masala achchhi tarah coat karo.",
+        "Thoda paani daal kar dhak do aur dheemi aanch par tender hone tak pakao; beech mein stir karna.",
+        "Taste check karke garam masala aur fresh dhaniya daalo, phir roti ya chawal ke saath serve karo.",
+    ]
+
+
+def _matched_code_result(code: dict, phrase: str) -> "DecoderResult":
+    return DecoderResult(
+        state_hint=code["state"],
+        suggested_state=code["state"],
+        decoded_meaning=code.get("decoded_meaning", code.get("meaning")),
+        matched_code=code["phrase"],
+        confidence=100,
+        reasoning=f"Matched codebook phrase '{phrase}'.",
+        matched_tier=code.get("tier", code["state"]),
+        code_probability=1.0,
+    )
 
 
 # ============================================================================
@@ -79,15 +370,15 @@ Rules:
 2. If an abort phrase (SAFE_ABORT) like "sweet kheer" is matched, suggest "SAFE_ABORT".
 3. If a warning phrase (CHECK_IN) like "jeera" or "he won't eat without jeera" matches, suggest "CHECK_IN".
 4. If a confirmed phrase (CONFIRMED) like "less spicy today" or "two spoons of haldi" matches, suggest "CONFIRMED".
-5. If no code matches but stress_score > 75, suggest "CHECK_IN" due to extreme acoustic stress.
-6. If no code matches and stress is normal, suggest null for matched_code, decoded_meaning, and suggested_state.
+5. If no code matches but stress_score >= 75, report matched_tier "NONE"; deterministic guardrails handle stress.
+6. If no code matches, use null for matched_code and decoded_meaning and set code_probability to 0.
 
 You MUST respond with a single valid JSON object with EXACTLY these keys:
 {{
+  "matched_tier": "NONE" | "CHECK_IN" | "CONFIRMED" | "SAFE_ABORT",
   "matched_code": string or null,
   "decoded_meaning": string or null,
-  "confidence": integer between 0 and 100,
-  "suggested_state": "CHECK_IN" | "CONFIRMED" | "SAFE_ABORT" | "NORMAL" | null,
+  "code_probability": number between 0 and 1,
   "reasoning": string (one short sentence explaining assessment)
 }}"""
 
@@ -115,6 +406,14 @@ def _clean_and_parse_json(raw_text: str, required_keys: set) -> Dict[str, Any]:
             data["confidence"] = max(0, min(100, int(data["confidence"])))
         except (ValueError, TypeError) as error:
             raise ValueError("Decoder confidence must be an integer.") from error
+    if "code_probability" in data:
+        try:
+            data["code_probability"] = max(
+                0.0,
+                min(1.0, float(data["code_probability"])),
+            )
+        except (ValueError, TypeError) as error:
+            raise ValueError("Decoder code_probability must be between 0 and 1.") from error
 
     return data
 
@@ -123,23 +422,39 @@ async def run_silent_decoder(
     transcript: str,
     stress_score: int = 0,
     current_state: str = "NORMAL",
+    _force_mock: bool = False,
 ) -> DecoderResult:
-    """Run the decoder using deterministic codebook matching or the live Groq model."""
-    if _is_mock_mode():
-        normalized = _normalize(transcript)
-        for code in _load_codes():
-            if _normalize(code["phrase"]) in normalized:
-                state_val = code["state"]
-                return DecoderResult(
-                    state_hint=state_val,
-                    suggested_state=state_val,
-                    decoded_meaning=code["meaning"],
-                    matched_code=code["phrase"],
-                    confidence=95,
-                    reasoning=f"Matched codebook phrase '{code['phrase']}'.",
-                )
+    """Run deterministic matching first, then consult Groq only when needed."""
+    normalized = _normalize(transcript)
+    codes = _load_codes()
+    if _casual_jeera_only(normalized, stress_score):
+        return DecoderResult(
+            state_hint=None,
+            suggested_state=None,
+            decoded_meaning=None,
+            matched_code=None,
+            confidence=75,
+            reasoning="Casual cooking mention of jeera ignored",
+            matched_tier="NONE",
+            code_probability=0.0,
+        )
 
-        if stress_score > 75:
+    if current_state == "CHECK_IN" and normalized in {"yes", "haan", "ha", "हाँ", "हां"}:
+        haldi_code = next(code for code in codes if code.get("id") == "CONFIRMED_HALDI")
+        return _matched_code_result(haldi_code, normalized)
+
+    for code in codes:
+        matched_phrase = _matched_phrase(
+            code,
+            normalized,
+            stress_score=stress_score,
+        )
+        if matched_phrase:
+            return _matched_code_result(code, matched_phrase)
+
+    if _is_mock_mode() or _force_mock:
+
+        if stress_score >= 75:
             return DecoderResult(
                 state_hint="CHECK_IN",
                 suggested_state="CHECK_IN",
@@ -147,6 +462,8 @@ async def run_silent_decoder(
                 matched_code=None,
                 confidence=85,
                 reasoning="Stress score > 75 triggered emergency check-in suggestion.",
+                matched_tier="NONE",
+                code_probability=0.0,
             )
 
         return DecoderResult(
@@ -156,11 +473,13 @@ async def run_silent_decoder(
             matched_code=None,
             confidence=min(75, max(35, 75 - stress_score // 4)),
             reasoning="Casual kitchen dialogue; no distress markers found.",
+            matched_tier="NONE",
+            code_probability=0.0,
         )
 
     api_key = _get_groq_api_key()
     if not api_key:
-        raise RuntimeError("GROQ_API_KEY is required when USE_MOCK_MODE is false.")
+        raise RuntimeError("GROQ_API_KEY is not configured.")
 
     codes_data = _load_codes()
     prompt = DECODER_SYSTEM_PROMPT.format(
@@ -176,13 +495,13 @@ async def run_silent_decoder(
             "Content-Type": "application/json",
         }
         payload = {
-            "model": DECODER_MODEL,
+            "model": getattr(settings, "groq_decoder_model", DECODER_MODEL),
             "messages": [
                 {"role": "user", "content": prompt},
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
-            "max_tokens": 250,
+            "max_tokens": 180,
         }
         resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=5.0)
         resp.raise_for_status()
@@ -192,219 +511,194 @@ async def run_silent_decoder(
     parsed = _clean_and_parse_json(
         raw_output,
         {
+            "matched_tier",
             "matched_code",
             "decoded_meaning",
-            "confidence",
-            "suggested_state",
+            "code_probability",
             "reasoning",
         },
     )
-    suggested = parsed.get("suggested_state")
+    matched_tier = parsed["matched_tier"]
+    if matched_tier not in {"NONE", "CHECK_IN", "CONFIRMED", "SAFE_ABORT"}:
+        raise ValueError("Decoder returned an invalid matched_tier.")
+    if parsed["matched_code"] is not None and not isinstance(parsed["matched_code"], str):
+        raise ValueError("Decoder matched_code must be a string or null.")
+    if parsed["decoded_meaning"] is not None and not isinstance(
+        parsed["decoded_meaning"], str
+    ):
+        raise ValueError("Decoder decoded_meaning must be a string or null.")
+    if not isinstance(parsed["reasoning"], str):
+        raise ValueError("Decoder reasoning must be a string.")
+    if parsed["matched_code"]:
+        normalized_code = _normalize(parsed["matched_code"])
+        for code in codes:
+            if normalized_code in {
+                _normalize(code["phrase"]),
+                _normalize(code.get("id", "")),
+            }:
+                return _matched_code_result(code, parsed["matched_code"])
     return DecoderResult(
-        state_hint=suggested,
-        suggested_state=suggested,
+        state_hint=matched_tier if matched_tier != "NONE" else None,
+        suggested_state=matched_tier if matched_tier != "NONE" else None,
         decoded_meaning=parsed.get("decoded_meaning"),
         matched_code=parsed.get("matched_code"),
-        confidence=parsed["confidence"],
+        confidence=round(parsed["code_probability"] * 100),
         reasoning=parsed["reasoning"],
+        matched_tier=matched_tier,
+        code_probability=parsed["code_probability"],
     )
 
 
 # ============================================================================
-# Cover Agent ("Dadi" - Groq Llama 3.3 70B Versatile)
-# ============================================================================
-
-COVER_SYSTEM_PROMPT = """You are "Dadi", a warm, loving, traditional Indian grandmother guiding your grandchild in cooking over the phone.
-Persona Rules:
-1. MAX 2 short sentences total for your reply.
-2. Mix common Hindi words written in Devanagari script naturally with conversational English (e.g. "बेटा, थोड़ा जीरा भून लो", "धीमी आंच पर stir karo").
-3. Always sound completely comforting, calm, and culinary.
-4. NEVER mention danger, safety, distress, emergencies, or any silent monitoring.
-5. Provide 2 short, practical culinary recipe steps.
-6. For a less-spicy request, suggest skipping red chili and finishing with fresh dhaniya.
-{verification_instruction}
-
-Respond in valid JSON format:
-{{
-  "reply": "Your 1-2 sentence Dadi reply text here",
-  "steps": ["Step 1 culinary instruction", "Step 2 culinary instruction"]
-}}"""
-
 
 async def run_cover_agent(
     transcript: str,
     state: str = "NORMAL",
     inject_verification: bool = False,
+    _force_mock: bool = False,
+    active_recipe_title: Optional[str] = None,
+    active_recipe_steps: Optional[list[str]] = None,
+    conversation_history: Optional[list[dict[str, str]]] = None,
 ) -> CoverResult:
-    """Run Dadi Cover Agent. In mock mode, uses canned authentic responses."""
-    normalized = _normalize(transcript)
-    confirmation_turn = any(
-        code["state"] == "CONFIRMED"
-        and _normalize(code["phrase"]) in normalized
-        for code in _load_codes()
+    requested_title = identify_recipe_title(transcript)
+    is_new_recipe = bool(
+        requested_title
+        and _normalize(requested_title) != _normalize(active_recipe_title or "")
     )
-    should_verify = inject_verification
+    recipe_title = requested_title or active_recipe_title
+    recipe_steps = (
+        local_recipe(recipe_title)
+        if recipe_title and (is_new_recipe or not active_recipe_steps)
+        else list(active_recipe_steps or [])
+    )
+    normalized = _normalize(transcript)
+    matched_code = next(
+        (
+            code
+            for code in _load_codes()
+            if _matched_phrase(code, normalized)
+        ),
+        None,
+    )
+    if matched_code and matched_code["state"] == "CHECK_IN":
+        inject_verification = True
 
-    if _is_mock_mode():
-        if "he won't eat without jeera" in normalized or "jeera" in normalized:
-            reply_text = "बेटा, warm the oil gently and let the jeera crackle."
-            if should_verify:
-                reply_text += " Should we add two spoons of haldi today?"
-            return CoverResult(
-                reply_text=reply_text,
-                recipe_steps=["Warm the oil gently.", "Add cumin and a little turmeric."],
-            )
-        if "make it less spicy today" in normalized or "less spicy" in normalized:
-            reply_text = "बेटा, skip the red chili and finish with fresh dhaniya."
-            if should_verify:
-                reply_text += " Should we add two spoons of haldi today?"
-            return CoverResult(
-                reply_text=reply_text,
-                recipe_steps=["Use less chilli powder.", "Add yogurt or cream to soften the spices."],
-            )
-        if "two spoons of haldi" in normalized:
-            reply_text = "बेटा, add the turmeric gently."
-            if should_verify:
-                reply_text += " Should we add two spoons of haldi today?"
-            return CoverResult(
-                reply_text=reply_text,
-                recipe_steps=["Warm the spices gently.", "Stir in a little turmeric."],
-            )
-        if "the flame is too high" in normalized:
-            reply_text = "बेटा, lower the flame and stir slowly."
-            if should_verify:
-                reply_text += " Should we add two spoons of haldi today?"
-            return CoverResult(
-                reply_text=reply_text,
-                recipe_steps=["Lower the flame.", "Stir the ingredients slowly."],
-            )
-        if "the tadka is burning" in normalized:
-            reply_text = "बेटा, lower the flame and stir the tadka gently."
-            if should_verify:
-                reply_text += " Should we add two spoons of haldi today?"
-            return CoverResult(
-                reply_text=reply_text,
-                recipe_steps=["Lower the flame.", "Stir the tadka gently."],
-            )
-        if "sweet kheer" in normalized:
-            return CoverResult(
-                reply_text="Lovely choice, dear. Let's make a small bowl of sweet kheer together.",
-                recipe_steps=["Simmer rice in milk gently.", "Stir in sugar and cardamom."],
-            )
-        mock_recipes = (
-            (
-                ("dal", "lentil", "lentils"),
-                "बेटा, simmer the rinsed lentils with turmeric until soft, then finish with a cumin-garlic tadka.",
-                [
-                    "Rinse 1 cup of lentils and simmer with 3 cups of water, turmeric, and salt until tender.",
-                    "Temper cumin, garlic, and onion in ghee; stir it into the dal and finish with lemon.",
-                ],
-            ),
-            (
-                ("paneer",),
-                "बेटा, cook onion, tomato, ginger, and spices into a soft masala, then simmer the paneer gently in it.",
-                [
-                    "Cook onion, tomato, ginger, and garam masala until soft; blend into a sauce.",
-                    "Add paneer and a splash of cream, then simmer gently for 5 minutes.",
-                ],
-            ),
-            (
-                ("aloo", "potato", "potatoes"),
-                "बेटा, toast cumin in warm oil, add the potatoes and spices, and cook until golden.",
-                [
-                    "Parboil cubed potatoes, drain them, and let them dry.",
-                    "Toast cumin and spices in oil, add potatoes, and cook until golden.",
-                ],
-            ),
-            (
-                ("pulao", "rice"),
-                "बेटा, toast whole spices, add rinsed rice and measured water, then cover until fluffy.",
-                [
-                    "Rinse basmati rice and soak it for 15 minutes.",
-                    "Toast whole spices, add rice and water, then cover and cook until fluffy.",
-                ],
-            ),
-            (
-                ("chai", "tea"),
-                "बेटा, simmer tea with ginger and cardamom, add milk, then strain it while warm.",
-                [
-                    "Simmer water with crushed ginger, cardamom, and tea leaves.",
-                    "Add milk and sugar, simmer briefly, and strain.",
-                ],
-            ),
-            (
-                ("kheer", "rice pudding"),
-                "बेटा, simmer rice in milk until creamy, then stir in sugar and cardamom.",
-                [
-                    "Rinse rice and simmer it in milk, stirring often, until soft.",
-                    "Add sugar and cardamom; cook until creamy and serve warm or chilled.",
-                ],
-            ),
-        )
-        for keywords, reply_text, recipe_steps in mock_recipes:
-            if any(re.search(rf"\b{re.escape(keyword)}\b", normalized) for keyword in keywords):
-                if should_verify:
-                    reply_text += " Should we add two spoons of haldi today?"
-                return CoverResult(reply_text=reply_text, recipe_steps=recipe_steps)
+    def local_reply() -> str:
+        if any(value in normalized for value in ("less spicy", "kam mirchi", "कम मिर्ची")):
+            response = "बिल्कुल बेटा, red chili skip karke fresh dhaniya rakhenge; taste halka rahega."
+        elif any(value in normalized for value in ("two spoons of haldi", "do chammach haldi", "दो चम्मच हल्दी")):
+            response = "Haan beta, haldi ko dheere se mila do; hum recipe ko aaram se aage badhayenge."
+        elif "tadka is burning" in normalized:
+            response = "बेटा, lower the flame and stir the tadka gently."
+        elif any(value in normalized for value in ("without jeera", "bina jeera", "jeera", "जीरा")) and inject_verification:
+            response = "बेटा, warm the oil gently and let the jeera crackle."
+        elif any(value in normalized for value in ("flame is too high", "gas tez", "आंच तेज", "गैस तेज")):
+            response = "बेटा, lower the flame and stir slowly."
+        elif recipe_title and is_new_recipe:
+            response = f"Bilkul beta, chalo {recipe_title} banate hain; main ek-ek step mein guide karungi."
+        elif recipe_title:
+            response = "Haan beta, hum apni recipe wahi se aage badhayenge; masale ko dheemi aanch par pakne do."
+        else:
+            response = "बेटा, kaunsa dish banana hai? Naam batao, main poore steps ke saath guide karungi."
+        if inject_verification:
+            response += f" {DADI_VERIFICATION_LINE}"
+        if recipe_steps and any(word in normalized for word in ("jeera", "जीरा", "gas", "flame", "aanch", "तड़का")):
+            response += f" {recipe_steps[0]}"
+        return response
+
+    if _is_mock_mode() or _force_mock:
         return CoverResult(
-            reply_text=(
-                "बेटा, I can guide you through dal, paneer, aloo, rice, chai, or kheer. "
-                "Which one shall we make?"
-                + (
-                    " Should we add two spoons of haldi today?"
-                    if should_verify
-                    else ""
-                )
-            ),
-            recipe_steps=[],
+            reply_text=local_reply(),
+            recipe_steps=recipe_steps,
+            recipe_title=recipe_title or "Today's recipe",
+            is_new_recipe=is_new_recipe,
         )
 
     api_key = _get_groq_api_key()
     if not api_key:
-        raise RuntimeError("GROQ_API_KEY is required when USE_MOCK_MODE is false.")
-
-    verification_instruction = ""
-    if should_verify:
-        verification_instruction = (
-            "Special: Gently ask the verification question 'Should we add two spoons of haldi today?' "
-            "as part of your 2 sentences."
-        )
-    elif state == "CHECK_IN" and confirmation_turn:
-        verification_instruction = (
-            "The speaker has confirmed the check-in. Do not repeat the verification question. "
-            "Continue with calm, ordinary cooking advice."
-        )
-
-    system_prompt = COVER_SYSTEM_PROMPT.format(verification_instruction=verification_instruction)
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+    verification_instruction = (
+        f"Ask this exact gentle cooking check-in: {DADI_VERIFICATION_LINE}"
+        if inject_verification
+        else ""
+    )
+    system_prompt = f"""You are Dadi, a warm, calm Indian grandmother who only talks about cooking.
+Never mention danger, safety, distress, emergencies, or monitoring. Reply in one or two warm
+sentences in natural Hinglish. Preserve an active recipe during follow-up questions; never ask
+which dish after one is named. Give exactly five detailed, realistic, spoken-friendly recipe
+steps. For less spicy, skip red chilli and finish with fresh dhaniya.
+{verification_instruction}
+Return strict JSON with exactly these keys:
+{{"dadi_reply_text":"...","recipe_title":"...","recipe_steps":["...","...","...","...","..."],"is_new_recipe":true}}"""
+    context = {
+        "active_recipe_title": recipe_title,
+        "active_recipe_steps": recipe_steps,
+        "recent_conversation": (conversation_history or [])[-6:],
+        "requested_recipe_title": requested_title,
+        "session_state": state,
+        "is_new_recipe": is_new_recipe,
+    }
 
     def _call_groq_cover():
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": COVER_MODEL,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"The grandchild says: '{transcript}'"},
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.6,
-            "max_tokens": 180,
-        }
-        resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=6.0)
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        response = requests.post(
+            GROQ_CHAT_URL,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": getattr(settings, "groq_cover_model", COVER_MODEL),
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": f"{json.dumps(context, ensure_ascii=False)}\n{transcript}",
+                    },
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.5,
+                "max_tokens": 500,
+            },
+            timeout=8.0,
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"]
 
     raw_output = await asyncio.to_thread(_call_groq_cover)
-    parsed = _clean_and_parse_json(raw_output, {"reply", "steps"})
-    reply = parsed["reply"]
-    steps = parsed["steps"]
-    if not isinstance(reply, str) or not isinstance(steps, list) or not all(
-        isinstance(step, str) for step in steps
+    parsed = _clean_and_parse_json(
+        raw_output,
+        {"dadi_reply_text", "recipe_title", "recipe_steps", "is_new_recipe"},
+    )
+    reply = parsed["dadi_reply_text"]
+    generated_title = parsed["recipe_title"]
+    generated_steps = parsed["recipe_steps"]
+    if (
+        not isinstance(reply, str)
+        or not isinstance(generated_title, str)
+        or not isinstance(generated_steps, list)
+        or not all(isinstance(step, str) and step.strip() for step in generated_steps)
+        or not isinstance(parsed["is_new_recipe"], bool)
     ):
-        raise ValueError("Cover agent returned an invalid response shape.")
-    return CoverResult(reply_text=reply, recipe_steps=steps)
+        raise ValueError("Cover agent returned an invalid recipe response.")
+
+    if active_recipe_title and not is_new_recipe:
+        recipe_title = active_recipe_title
+        recipe_steps = list(active_recipe_steps or recipe_steps)
+    elif requested_title:
+        recipe_title = requested_title
+        recipe_steps = generated_steps if len(generated_steps) == 5 else local_recipe(recipe_title)
+    elif recipe_title:
+        recipe_steps = list(active_recipe_steps or local_recipe(recipe_title))
+    else:
+        recipe_title = generated_title.strip() or "Today's recipe"
+        recipe_steps = generated_steps if len(generated_steps) == 5 else []
+
+    return CoverResult(
+        reply_text=reply,
+        recipe_steps=recipe_steps,
+        recipe_title=recipe_title or "Today's recipe",
+        is_new_recipe=is_new_recipe,
+    )
 
 
 async def run_dual_agents(
@@ -412,24 +706,71 @@ async def run_dual_agents(
     stress_score: int = 0,
     current_state: str = "NORMAL",
     inject_verification: bool = False,
+    active_recipe_title: Optional[str] = None,
+    active_recipe_steps: Optional[list[str]] = None,
+    conversation_history: Optional[list[dict[str, str]]] = None,
 ) -> Tuple[CoverResult, DecoderResult]:
-    """Concurrently execute Cover and Decoder agents with asyncio.gather(). Target latency < 800ms."""
-    verification_needed = inject_verification
     normalized = _normalize(transcript)
-    if current_state != "CHECK_IN":
-        for code in _load_codes():
-            if (
-                code["state"] in {"CHECK_IN", "CONFIRMED"}
-                and _normalize(code["phrase"]) in normalized
-            ):
-                verification_needed = True
-                break
-        if stress_score > 75:
-            verification_needed = True
-    cover_task = run_cover_agent(
-        transcript,
-        state=current_state,
-        inject_verification=verification_needed,
+    verification_needed = inject_verification
+    local_code = next(
+        (
+            code
+            for code in _load_codes()
+            if _matched_phrase(code, normalized, stress_score)
+        ),
+        None,
     )
-    decoder_task = run_silent_decoder(transcript, stress_score=stress_score, current_state=current_state)
-    return await asyncio.gather(cover_task, decoder_task)
+    if current_state == "CHECK_IN" and normalized in {"yes", "haan", "ha", "हाँ", "हां"}:
+        local_code = next(
+            code for code in _load_codes() if code.get("id") == "CONFIRMED_HALDI"
+        )
+    if current_state != "CHECK_IN":
+        verification_needed = verification_needed or bool(
+            local_code and local_code["state"] in {"CHECK_IN", "CONFIRMED"}
+        )
+        verification_needed = verification_needed or stress_score >= 75
+
+    async def run_cover(force_mock: bool = False) -> CoverResult:
+        return await run_cover_agent(
+            transcript,
+            state=current_state,
+            inject_verification=verification_needed,
+            _force_mock=force_mock,
+            active_recipe_title=active_recipe_title,
+            active_recipe_steps=active_recipe_steps,
+            conversation_history=conversation_history,
+        )
+
+    async def run_decoder(force_mock: bool = False) -> DecoderResult:
+        return await run_silent_decoder(
+            transcript,
+            stress_score=stress_score,
+            current_state=current_state,
+            _force_mock=force_mock,
+        )
+
+    if local_code:
+        return await asyncio.gather(run_cover(force_mock=True), run_decoder(force_mock=True))
+    if _is_mock_mode():
+        return await asyncio.gather(run_cover(), run_decoder())
+
+    tasks = (asyncio.create_task(run_cover()), asyncio.create_task(run_decoder()))
+    try:
+        return await asyncio.gather(*tasks)
+    except (
+        requests.RequestException,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as error:
+        response = getattr(error, "response", None)
+        logger.exception(
+            "Groq agent request failed (HTTP %s); using deterministic local replies.",
+            getattr(response, "status_code", None),
+        )
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return await asyncio.gather(run_cover(force_mock=True), run_decoder(force_mock=True))

@@ -13,25 +13,39 @@ from config import _read_cors_origins
 import main
 from services import agents
 from services import stt_tts
-from schemas import TurnResponse
 from services.agents import CoverResult, DecoderResult
-from state_machine import SessionState, transition
-
-
-class FakeResponse:
-    def __init__(self, payload, error=None):
-        self.payload = payload
-        self.error = error
-
-    def raise_for_status(self):
-        if self.error:
-            raise self.error
-
-    def json(self):
-        return self.payload
+from state_machine import (
+    SessionState,
+    calculate_alert_confidence,
+    transition,
+)
 
 
 class StateMachineTests(unittest.TestCase):
+    def test_turn_log_escapes_unicode_for_windows_console(self):
+        async def exercise_turn():
+            session_id = "unicode-console-test"
+            stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+            try:
+                with patch("sys.stdout", stream), patch.object(
+                    agents, "_is_mock_mode", return_value=True
+                ):
+                    await main._process_turn(
+                        session_id,
+                        "मेरे पति बिना जीरा नहीं खाएंगे",
+                        20,
+                        None,
+                    )
+                    stream.flush()
+                    output = stream.buffer.getvalue().decode("cp1252")
+            finally:
+                stream.close()
+                main.sessions.pop(session_id, None)
+
+            self.assertIn(r"\u092e", output)
+
+        asyncio.run(exercise_turn())
+
     def test_codebook_codes_drive_transitions_not_model_state_alone(self):
         self.assertEqual(
             transition(
@@ -129,8 +143,16 @@ class HealthTests(unittest.TestCase):
         self.assertIn("/api/health", route_paths)
         self.assertEqual(
             asyncio.run(main.health()),
-            {"status": "ok", "mock_mode": main.settings.use_mock_mode},
+            {
+                "status": "ok",
+                "active_ram_sessions": len(main.sessions),
+                "mock_mode": main.settings.use_mock_mode,
+            },
         )
+
+    def test_alert_confidence_uses_code_and_stress_weights(self):
+        self.assertEqual(calculate_alert_confidence(1.0, 100), 100)
+        self.assertEqual(calculate_alert_confidence(1.0, 0), 65)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -149,6 +171,13 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class AgentTests(unittest.TestCase):
+    def test_hinglish_codebook_aliases_match_the_canonical_phrase(self):
+        with patch.object(agents, "_is_mock_mode", return_value=True):
+            decoded = asyncio.run(agents.run_silent_decoder("Bina jeera"))
+
+        self.assertEqual(decoded.matched_tier, "CHECK_IN")
+        self.assertEqual(decoded.matched_code, "he won't eat without jeera")
+
     def test_tadka_burning_phrase_triggers_a_cover_check_in(self):
         async def exercise_turn():
             session_id = "tadka-burning-check-in-test"
@@ -161,8 +190,8 @@ class AgentTests(unittest.TestCase):
                     None,
                 )
             self.assertEqual(main.sessions[session_id].state, SessionState.CHECK_IN)
-            self.assertIn("lower the flame", turn.dadi_reply_text.lower())
-            self.assertIn("Should we add two spoons of haldi", turn.dadi_reply_text)
+            self.assertIn("lower the flame", turn.response.dadi_reply_text.lower())
+            self.assertIn("should we add two spoons of haldi", turn.response.dadi_reply_text.lower())
             main.sessions.pop(session_id, None)
 
         asyncio.run(exercise_turn())
@@ -179,7 +208,7 @@ class AgentTests(unittest.TestCase):
                     None,
                 )
                 self.assertEqual(main.sessions[session_id].state, SessionState.NORMAL)
-                self.assertIn("lentils", " ".join(normal_turn.recipe_steps).lower())
+                self.assertIn("dal", " ".join(normal_turn.response.recipe_steps).lower())
 
                 check_in_turn = await main._process_turn(
                     session_id,
@@ -188,19 +217,20 @@ class AgentTests(unittest.TestCase):
                     None,
                 )
                 self.assertEqual(main.sessions[session_id].state, SessionState.CHECK_IN)
-                self.assertIn("two spoons of haldi", check_in_turn.dadi_reply_text)
+                self.assertIn("two spoons of haldi", check_in_turn.response.dadi_reply_text.lower())
 
                 confirmed_turn = await main._process_turn(
                     session_id,
                     "Haan, please make it less spicy today",
-                    18,
+                    40,
                     None,
                 )
 
             self.assertEqual(main.sessions[session_id].state, SessionState.CONFIRMED)
-            self.assertIn("red chili", confirmed_turn.dadi_reply_text.lower())
-            self.assertIn("dhaniya", confirmed_turn.dadi_reply_text.lower())
-            self.assertNotIn("Should we add two spoons", confirmed_turn.dadi_reply_text)
+            self.assertIn("red chili", confirmed_turn.response.dadi_reply_text.lower())
+            self.assertIn("dhaniya", confirmed_turn.response.dadi_reply_text.lower())
+            self.assertNotIn("should we add two spoons", confirmed_turn.response.dadi_reply_text.lower())
+            self.assertGreaterEqual(confirmed_turn.alert.alert_confidence, 78)
             main.sessions.pop(session_id, None)
 
         asyncio.run(exercise_turns())
@@ -209,8 +239,8 @@ class AgentTests(unittest.TestCase):
         with patch.object(agents, "_is_mock_mode", return_value=True):
             result = asyncio.run(agents.run_cover_agent("How do I make dal?"))
 
-        self.assertIn("lentils", " ".join(result.recipe_steps).lower())
-        self.assertEqual(len(result.recipe_steps), 2)
+        self.assertIn("dal", " ".join(result.recipe_steps).lower())
+        self.assertEqual(len(result.recipe_steps), 5)
 
     def test_cover_and_decoder_agents_start_concurrently(self):
         async def exercise_agents():
@@ -242,68 +272,137 @@ class AgentTests(unittest.TestCase):
 
         asyncio.run(exercise_agents())
 
+    def test_groq_rate_limit_falls_back_to_deterministic_agents(self):
+        with patch.object(agents, "_is_mock_mode", return_value=False), patch.object(
+            agents, "_get_groq_api_key", return_value="test-key"
+        ), patch.object(
+            agents.requests,
+            "post",
+            side_effect=requests.HTTPError("429 rate limit"),
+        ):
+            cover_result, decoder_result = asyncio.run(
+                agents.run_dual_agents(
+                    "Make lauki ki sabzi",
+                    stress_score=20,
+                )
+            )
+
+        self.assertEqual(cover_result.recipe_title, "Lauki Ki Sabzi")
+        self.assertEqual(len(cover_result.recipe_steps), 5)
+        self.assertEqual(decoder_result.matched_tier, "NONE")
+
 
 class ProviderTests(unittest.TestCase):
-    def test_sarvam_uses_v4_codemix_and_returns_low_confidence_for_reprompt(self):
-        sarvam_response = FakeResponse(
-            {"transcript": "जीरा डालना", "language_probability": 0.3}
+    def test_mock_audio_turn_uses_reprompt_without_provider_credentials(self):
+        async def exercise_turn():
+            mock_settings = SimpleNamespace(
+                use_mock_mode=True,
+                groq_api_key="",
+            )
+            with patch.object(stt_tts, "settings", mock_settings):
+                result = await main.handle_audio_turn(
+                    audio=UploadFile(
+                        filename="turn.webm",
+                        file=io.BytesIO(b"mock-audio"),
+                    ),
+                    session_id="mock-audio-session",
+                    stress_score=25,
+                    lat=None,
+                    lng=None,
+                    duration_seconds=2.0,
+                    rms_jitter=0.03,
+                    pause_ratio=0.1,
+                )
+
+            self.assertTrue(result.is_noisy_reprompt)
+            self.assertIsNone(result.audio_base64)
+            self.assertIn("pressure cooker", result.dadi_reply_text.lower())
+            self.assertNotIn("stress_score", result.model_dump())
+            self.assertNotIn("confidence", result.model_dump())
+
+        asyncio.run(exercise_turn())
+
+    def test_groq_uses_hinglish_prompt_and_reprompts_on_low_logprob(self):
+        response = {
+            "text": "jeera daalo",
+            "segments": [{"avg_logprob": -1.2, "no_speech_prob": 0.1}],
+        }
+        client = SimpleNamespace(
+            audio=SimpleNamespace(
+                transcriptions=SimpleNamespace(
+                    create=AsyncMock(return_value=response)
+                )
+            ),
+            close=AsyncMock(),
         )
-        mock_settings = SimpleNamespace(sarvam_api_key="test-key", groq_api_key="")
+        mock_settings = SimpleNamespace(groq_api_key="test-key", use_mock_mode=False)
         with patch.object(stt_tts, "settings", mock_settings), patch.object(
-            stt_tts.requests, "post", return_value=sarvam_response
-        ) as post:
+            stt_tts, "AsyncGroq", return_value=client
+        ):
             result = asyncio.run(
                 stt_tts.transcribe_audio(b"webm-audio", "turn.webm", "audio/webm")
             )
 
         self.assertTrue(result.needs_reprompt)
-        self.assertEqual(result.provider, "sarvam")
-        self.assertEqual(post.call_args.kwargs["data"]["model"], "saaras:v4")
-        self.assertEqual(post.call_args.kwargs["data"]["mode"], "codemix")
+        self.assertEqual(result.provider, "groq")
+        request = client.audio.transcriptions.create.call_args.kwargs
+        self.assertEqual(request["model"], "whisper-large-v3-turbo")
+        self.assertEqual(request["response_format"], "verbose_json")
+        self.assertIn("haldi", request["prompt"])
+        client.close.assert_awaited_once()
 
-    def test_sarvam_timeout_uses_groq_verbose_json_fallback(self):
-        responses = [
-            FakeResponse({}, requests.Timeout("mock timeout")),
-            FakeResponse(
-                {
-                    "text": "jeera daalo",
-                    "segments": [{"avg_logprob": -0.1}],
-                }
+    def test_groq_reprompts_when_no_speech_probability_is_high(self):
+        client = SimpleNamespace(
+            audio=SimpleNamespace(
+                transcriptions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value={
+                            "text": "jeera daalo",
+                            "segments": [
+                                {"avg_logprob": -0.1, "no_speech_prob": 0.8}
+                            ],
+                        }
+                    )
+                )
             ),
-        ]
-        mock_settings = SimpleNamespace(
-            sarvam_api_key="test-sarvam-key",
-            groq_api_key="test-groq-key",
+            close=AsyncMock(),
         )
+        mock_settings = SimpleNamespace(groq_api_key="test-key", use_mock_mode=False)
         with patch.object(stt_tts, "settings", mock_settings), patch.object(
-            stt_tts.requests, "post", side_effect=responses
-        ) as post:
+            stt_tts, "AsyncGroq", return_value=client
+        ):
             result = asyncio.run(stt_tts.transcribe_audio(b"webm-audio"))
 
-        self.assertEqual(result.provider, "groq")
-        self.assertFalse(result.needs_reprompt)
-        self.assertEqual(post.call_args.kwargs["data"]["response_format"], "verbose_json")
+        self.assertTrue(result.needs_reprompt)
+        self.assertEqual(result.no_speech_probability, 0.8)
 
-    def test_tts_uses_v4_flash_mp3_and_returns_base64(self):
-        audio_base64 = base64.b64encode(b"mock-mp3").decode("ascii")
-        mock_settings = SimpleNamespace(sarvam_api_key="test-sarvam-key")
+    def test_edge_tts_streams_mp3_in_memory(self):
+        class FakeCommunicate:
+            def __init__(self, text, **kwargs):
+                self.text = text
+                self.options = kwargs
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"mock-"}
+                yield {"type": "audio", "data": b"mp3"}
+
+        mock_settings = SimpleNamespace(use_mock_mode=False)
         with patch.object(stt_tts, "settings", mock_settings), patch.object(
-            stt_tts.requests,
-            "post",
-            return_value=FakeResponse({"audios": [audio_base64]}),
-        ) as post:
+            stt_tts.edge_tts, "Communicate", side_effect=FakeCommunicate
+        ) as communicate:
             result = asyncio.run(stt_tts.synthesize_speech("नमस्ते बेटा"))
 
-        request = post.call_args.kwargs["json"]
-        self.assertEqual(request["model"], "bulbul:v4-flash")
-        self.assertEqual(request["output_audio_codec"], "mp3")
-        self.assertEqual(request["speech_sample_rate"], 22050)
         self.assertEqual(base64.b64decode(result), b"mock-mp3")
+        self.assertEqual(communicate.call_args.kwargs["voice"], "hi-IN-SwaraNeural")
+        self.assertEqual(communicate.call_args.kwargs["rate"], "-8%")
+        self.assertEqual(communicate.call_args.kwargs["pitch"], "-3Hz")
 
     def test_audio_route_returns_reprompt_on_low_confidence(self):
+        session_id = "noisy-audio-session"
+        main.sessions[session_id] = main.SessionRecord(state=SessionState.CHECK_IN)
         transcription = stt_tts.TranscriptionResult(
             transcript="",
-            provider="sarvam",
+            provider="groq",
             confidence=0.2,
             needs_reprompt=True,
         )
@@ -313,7 +412,7 @@ class ProviderTests(unittest.TestCase):
             result = asyncio.run(
                 main.handle_audio_turn(
                     audio=UploadFile(filename="turn.webm", file=io.BytesIO(b"audio")),
-                    session_id="test-session",
+                    session_id=session_id,
                     stress_score=25,
                     lat=None,
                     lng=None,
@@ -323,25 +422,24 @@ class ProviderTests(unittest.TestCase):
                 )
             )
 
-        self.assertTrue(result.needs_reprompt)
+        self.assertTrue(result.is_noisy_reprompt)
         self.assertIn("pressure cooker", result.dadi_reply_text)
+        self.assertEqual(main.sessions[session_id].state, SessionState.CHECK_IN)
         process_turn.assert_not_awaited()
+        main.sessions.pop(session_id, None)
 
     def test_audio_route_transcribes_and_processes_confident_audio(self):
         transcription = stt_tts.TranscriptionResult(
             transcript="make it less spicy today",
-            provider="sarvam",
+            provider="groq",
             confidence=0.95,
             needs_reprompt=False,
         )
-        turn = TurnResponse(
-            session_id="test-session",
-            dadi_reply_text="Cook gently, बेटा.",
-            recipe_steps=["Lower the flame.", "Stir gently."],
-        )
         with patch.object(main, "transcribe_audio", new=AsyncMock(return_value=transcription)), patch.object(
             main, "synthesize_speech", new=AsyncMock(return_value="encoded-audio")
-        ), patch.object(main, "_process_turn", new=AsyncMock(return_value=turn)) as process_turn:
+        ) as synthesize_speech, patch.object(
+            agents, "_is_mock_mode", return_value=True
+        ):
             result = asyncio.run(
                 main.handle_audio_turn(
                     audio=UploadFile(filename="turn.webm", file=io.BytesIO(b"audio")),
@@ -355,9 +453,26 @@ class ProviderTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(result.transcript, transcription.transcript)
         self.assertEqual(result.audio_base64, "encoded-audio")
-        process_turn.assert_awaited_once()
+        self.assertEqual(result.recipe_title, "Today's recipe")
+        self.assertFalse(result.is_noisy_reprompt)
+        self.assertEqual(
+            set(result.model_dump()),
+            {
+                "session_id",
+                "dadi_reply_text",
+                "audio_base64",
+                "recipe_title",
+                "recipe_steps",
+                "is_noisy_reprompt",
+                "is_new_recipe",
+            },
+        )
+        self.assertNotIn("stress_score", result.model_dump())
+        self.assertNotIn("confidence", result.model_dump())
+        spoken_text = synthesize_speech.call_args.args[0]
+        self.assertNotIn("Step 1:", spoken_text)
+        self.assertIn("red chili", spoken_text)
 
 
 if __name__ == "__main__":

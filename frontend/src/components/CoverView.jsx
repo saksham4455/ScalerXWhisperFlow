@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE_URL } from "../config/api";
 import {
+  pauseDadiAudio,
   registerDadiAudioElement,
   startMicCapture,
   stopDadiAudio,
@@ -52,19 +53,49 @@ export default function CoverView({
   const [locationConsented, setLocationConsented] = useState(false);
   const [location, setLocation] = useState(null);
   const [notice, setNotice] = useState("");
+  const [cachedFillers, setCachedFillers] = useState(null);
+  const [playbackState, setPlaybackState] = useState("IDLE");
+  const [currentStepIndex, setCurrentStepIndex] = useState(0);
+  const [resumeAvailable, setResumeAvailable] = useState(false);
   const captureRef = useRef(null);
   const audioRef = useRef(null);
+  const recipeAudioRef = useRef(null);
   const fillerTimerRef = useRef(null);
+  const fillerPlayedRef = useRef(false);
+  const fillerIsPlayingRef = useRef(false);
+  const playbackStateRef = useRef("IDLE");
+  const stepsRef = useRef([]);
+  const stepIndexRef = useRef(0);
+  const stepAudioIndexRef = useRef(null);
+  const recipeFinishedRef = useRef(false);
+  const narrationRunRef = useRef(0);
+  const stepAdvanceTimerRef = useRef(null);
+  const resumeTimerRef = useRef(null);
   const discardRecordingRef = useRef(false);
   const pendingTurnsRef = useRef(createTurnQueue());
   const pendingWipesRef = useRef(new Set());
   const flushingQueueRef = useRef(false);
   const flushRequestedRef = useRef(false);
-  const sessionActiveRef = useRef(false);
   const flushQueuedTurnsRef = useRef(null);
   const activeRequestsRef = useRef(new Map());
   const activeSessionIdRef = useRef(sessionId);
   activeSessionIdRef.current = sessionId;
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE_URL}/api/cached-fillers`, { cache: "no-store" })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Cached audio request failed (${response.status}).`);
+        return response.json();
+      })
+      .then((fillers) => {
+        if (active) setCachedFillers(fillers);
+      })
+      .catch((error) => console.warn("Could not load cached audio; using local assets.", error));
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     registerDadiAudioElement(audioRef.current);
@@ -74,7 +105,7 @@ export default function CoverView({
     function onPageHide() {
       pendingTurnsRef.current.clear();
       pendingWipesRef.current.forEach(sendWipeBeacon);
-      if (sessionActiveRef.current) sendWipeBeacon(sessionId);
+      sendWipeBeacon(sessionId);
     }
     window.addEventListener("online", onOnline);
     window.addEventListener("pagehide", onPageHide);
@@ -83,22 +114,31 @@ export default function CoverView({
       window.removeEventListener("pagehide", onPageHide);
       discardRecordingRef.current = true;
       window.clearTimeout(fillerTimerRef.current);
+      window.clearTimeout(stepAdvanceTimerRef.current);
+      window.clearTimeout(resumeTimerRef.current);
       stopDadiAudio();
+      recipeAudioRef.current?.pause();
       stopMicCapture().catch((error) => console.error("Could not stop microphone.", error));
       registerDadiAudioElement(null);
     };
   }, [sessionId]);
 
-  function speakInBrowser(textToSpeak) {
+  function setVoiceState(nextState) {
+    playbackStateRef.current = nextState;
+    setPlaybackState(nextState);
+  }
+
+  function speakInBrowser(textToSpeak, onEnded) {
     if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return false;
     window.speechSynthesis.cancel();
     const utterance = new window.SpeechSynthesisUtterance(textToSpeak);
     utterance.lang = "en-IN";
+    utterance.onend = onEnded;
     window.speechSynthesis.speak(utterance);
     return true;
   }
 
-  function playDadiAudio(source, fallbackText = "") {
+  function playDadiAudio(source, fallbackText = "", onEnded) {
     const audio = audioRef.current;
     if (!audio || !source) return;
     stopDadiAudio();
@@ -107,12 +147,181 @@ export default function CoverView({
       if (fallbackStarted) return;
       fallbackStarted = true;
       audio.onerror = null;
-      if (fallbackText && speakInBrowser(fallbackText)) return;
+      if (fallbackText && speakInBrowser(fallbackText, onEnded)) return;
       console.error("Could not play Dadi audio.", error);
+      onEnded?.();
     };
     audio.onerror = handlePlaybackError;
+    audio.onended = () => {
+      if (fillerIsPlayingRef.current) fillerIsPlayingRef.current = false;
+      onEnded?.();
+    };
     audio.src = source;
     audio.play().catch(handlePlaybackError);
+  }
+
+  function stopFillerPlayback() {
+    window.clearTimeout(fillerTimerRef.current);
+    if (!fillerIsPlayingRef.current) return;
+    fillerIsPlayingRef.current = false;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+      audio.onended = null;
+      audio.onerror = null;
+    }
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+  }
+
+  function pauseRecipe() {
+    window.clearTimeout(stepAdvanceTimerRef.current);
+    window.clearTimeout(resumeTimerRef.current);
+    narrationRunRef.current += 1;
+    recipeAudioRef.current?.pause();
+    if (playbackStateRef.current === "SPEAKING_REPLY") pauseDadiAudio();
+    else if (window.speechSynthesis) window.speechSynthesis.cancel();
+    setResumeAvailable(stepsRef.current.length > 0);
+    setVoiceState("PAUSED");
+  }
+
+  async function playRecipeStep(index, runId) {
+    if (
+      runId !== narrationRunRef.current
+      || playbackStateRef.current === "PAUSED"
+      || playbackStateRef.current === "LISTENING"
+    ) return;
+    const step = stepsRef.current[index];
+    if (!step) {
+      setVoiceState("IDLE");
+      setResumeAvailable(false);
+      recipeFinishedRef.current = true;
+      return;
+    }
+    recipeFinishedRef.current = false;
+    stepIndexRef.current = index;
+    setCurrentStepIndex(index);
+    setVoiceState("PLAYING_RECIPE");
+    const audio = recipeAudioRef.current;
+    if (!audio) return;
+    const advance = () => {
+      stepAdvanceTimerRef.current = window.setTimeout(
+        () => playRecipeStep(index + 1, runId),
+        1000,
+      );
+    };
+    const playCurrentAudio = () => {
+      if (runId !== narrationRunRef.current) return;
+      audio.onended = advance;
+      audio.onerror = () => {
+        audio.onerror = null;
+        if (!speakInBrowser(step, advance)) {
+          setNotice("Step audio isn't available. You can read the highlighted step below.");
+          advance();
+        }
+      };
+      audio.play().catch(() => {
+        audio.onerror?.();
+      });
+    };
+
+    if (stepAudioIndexRef.current === index && audio?.src) {
+      playCurrentAudio();
+      return;
+    }
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/speak`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: step,
+          session_id: activeSessionIdRef.current,
+          current_step_index: index,
+        }),
+      });
+      if (!response.ok) throw new Error(`Step speech failed (${response.status}).`);
+      const result = await response.json();
+      if (
+        runId !== narrationRunRef.current
+        || playbackStateRef.current === "PAUSED"
+        || playbackStateRef.current === "LISTENING"
+      ) return;
+      audio.src = `data:audio/mpeg;base64,${result.audio_base64}`;
+      audio.currentTime = 0;
+      stepAudioIndexRef.current = index;
+      playCurrentAudio();
+    } catch (error) {
+      if (runId !== narrationRunRef.current) return;
+      console.error("Could not load recipe step audio.", error);
+      if (!speakInBrowser(step, advance)) {
+        setNotice("Step audio isn't available. You can read the highlighted step below.");
+        advance();
+      }
+    }
+  }
+
+  function startRecipe(index) {
+    if (!stepsRef.current.length) return;
+    const startIndex = index ?? (recipeFinishedRef.current ? 0 : stepIndexRef.current);
+    recipeFinishedRef.current = false;
+    window.clearTimeout(resumeTimerRef.current);
+    window.clearTimeout(stepAdvanceTimerRef.current);
+    setResumeAvailable(false);
+    const runId = ++narrationRunRef.current;
+    const audio = recipeAudioRef.current;
+    if (stepAudioIndexRef.current === startIndex && audio?.src && audio.currentTime > 0) {
+      setCurrentStepIndex(startIndex);
+      stepIndexRef.current = startIndex;
+      setVoiceState("PLAYING_RECIPE");
+      audio.onended = () => {
+        stepAdvanceTimerRef.current = window.setTimeout(
+          () => playRecipeStep(startIndex + 1, runId),
+          1000,
+        );
+      };
+      audio.play().catch((error) => console.error("Could not resume recipe step.", error));
+      return;
+    }
+    if (stepAudioIndexRef.current !== startIndex) {
+      audio?.pause();
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+    }
+    playRecipeStep(startIndex, runId);
+  }
+
+  function scheduleRecipeResume(responseSessionId) {
+    setResumeAvailable(stepsRef.current.length > 0);
+    if (!stepsRef.current.length) {
+      setVoiceState("IDLE");
+      return;
+    }
+    setVoiceState("PAUSED");
+    window.clearTimeout(resumeTimerRef.current);
+    resumeTimerRef.current = window.setTimeout(() => {
+      if (responseSessionId === activeSessionIdRef.current) startRecipe();
+    }, 2000);
+  }
+
+  function playReply(data, responseSessionId) {
+    setVoiceState("SPEAKING_REPLY");
+    const afterReply = () => {
+      if (responseSessionId !== activeSessionIdRef.current) return;
+      if (data.is_new_recipe) {
+        startRecipe(0);
+      } else {
+        scheduleRecipeResume(responseSessionId);
+      }
+    };
+    if (data.audio_base64) {
+      playDadiAudio(
+        `data:audio/mpeg;base64,${data.audio_base64}`,
+        data.dadi_reply_text,
+        afterReply,
+      );
+    } else if (!speakInBrowser(data.dadi_reply_text, afterReply)) {
+      afterReply();
+    }
   }
 
   function trackSessionRequest(requestSessionId, request) {
@@ -144,15 +353,22 @@ export default function CoverView({
 
   function showTextTurn(data, transcript, responseSessionId) {
     if (responseSessionId !== activeSessionIdRef.current) return;
+    narrationRunRef.current += 1;
+    recipeAudioRef.current?.pause();
+    stopDadiAudio();
     setReply(data.dadi_reply_text);
-    setSteps(data.recipe_steps);
-    setDishTitle(transcript);
+    stepsRef.current = data.recipe_steps || [];
+    setSteps(stepsRef.current);
+    setDishTitle(data.recipe_title || transcript);
     setText("");
     setNotice("");
-    sessionActiveRef.current = true;
-    if (data.audio_base64) {
-      playDadiAudio(`data:audio/mpeg;base64,${data.audio_base64}`);
+    if (data.is_new_recipe) {
+      stepIndexRef.current = 0;
+      recipeFinishedRef.current = false;
+      stepAudioIndexRef.current = null;
+      setCurrentStepIndex(0);
     }
+    playReply(data, responseSessionId);
   }
 
   async function flushQueuedTurns() {
@@ -213,6 +429,12 @@ export default function CoverView({
       session_id: sessionId,
       transcript: cleanTranscript,
       stress_score: 18,
+      acoustic: {
+        stress_score: 18,
+        rms_jitter: 0,
+        pause_ratio: 0,
+        words_per_sec: 0,
+      },
       location,
       location_consented: locationConsented,
     };
@@ -224,6 +446,7 @@ export default function CoverView({
     }
 
     setBusy(true);
+    setVoiceState("THINKING");
     setNotice("");
     try {
       const data = await sendTextTurn(payload);
@@ -231,6 +454,7 @@ export default function CoverView({
     } catch (error) {
       console.error("Could not send recipe request.", error);
       if (payload.session_id !== activeSessionIdRef.current) return;
+      setVoiceState(stepsRef.current.length ? "PAUSED" : "IDLE");
       if (!navigator.onLine) {
         pendingTurnsRef.current.enqueue(payload);
         setText("");
@@ -240,6 +464,7 @@ export default function CoverView({
       }
     } finally {
       setBusy(false);
+      if (playbackStateRef.current === "THINKING") setVoiceState("IDLE");
     }
   }
 
@@ -255,12 +480,20 @@ export default function CoverView({
   }
 
   async function sendAudioTurn(payload) {
-    fillerTimerRef.current = window.setTimeout(() => {
-      playDadiAudio(
-        "/audio/filler_tadka.mp3",
-        "Ek minute beta, let the tadka splutter properly...",
-      );
-    }, 3000);
+    fillerPlayedRef.current = false;
+    fillerIsPlayingRef.current = false;
+    if (!fillerPlayedRef.current) {
+      fillerTimerRef.current = window.setTimeout(() => {
+        fillerPlayedRef.current = true;
+        fillerIsPlayingRef.current = true;
+        playDadiAudio(
+          cachedFillers?.filler_tadka
+            ? `data:audio/mpeg;base64,${cachedFillers.filler_tadka}`
+            : "/audio/filler_tadka.mp3",
+          "Ek minute beta, let the tadka splutter...",
+        );
+      }, 3000);
+    }
     try {
       return await trackSessionRequest(payload.session_id, async () => {
         const formData = new FormData();
@@ -268,9 +501,16 @@ export default function CoverView({
         formData.append("audio", payload.blob, filename);
         formData.append("session_id", payload.session_id);
         formData.append("stress_score", String(payload.metrics.stressScore));
+        formData.append("location_consented", String(Boolean(payload.location)));
         formData.append("duration_seconds", String(payload.duration_seconds));
         formData.append("rms_jitter", String(payload.metrics.rmsJitter));
         formData.append("pause_ratio", String(payload.metrics.pauseRatio));
+        formData.append("acoustic_json", JSON.stringify({
+          stress_score: payload.metrics.stressScore,
+          rms_jitter: payload.metrics.rmsJitter,
+          pause_ratio: payload.metrics.pauseRatio,
+          words_per_sec: payload.metrics.wordsPerSec,
+        }));
         if (payload.location) {
           formData.append("lat", String(payload.location.lat));
           formData.append("lng", String(payload.location.lng));
@@ -280,6 +520,7 @@ export default function CoverView({
           method: "POST",
           body: formData,
         });
+        stopFillerPlayback();
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({}));
           throw new Error(errorData.detail || `Audio turn failed (${response.status}).`);
@@ -287,34 +528,33 @@ export default function CoverView({
         return response.json();
       });
     } finally {
-      window.clearTimeout(fillerTimerRef.current);
+      stopFillerPlayback();
     }
   }
 
   function showAudioTurn(data, responseSessionId) {
     if (responseSessionId !== activeSessionIdRef.current) return;
-    if (data.needs_reprompt) {
-      setReply("");
-      setSteps([]);
-      setDishTitle("");
+    stopDadiAudio();
+    if (data.is_noisy_reprompt) {
+      setReply(data.dadi_reply_text);
       setNotice(data.dadi_reply_text);
-      if (data.audio_base64) {
-        playDadiAudio(`data:audio/mpeg;base64,${data.audio_base64}`);
-      } else {
-        playDadiAudio(
-          "/audio/noisy_cooker.mp3",
-          "The pressure cooker is loud today beta, tell me that ingredient once more.",
-        );
-      }
+      playReply(
+        { ...data, is_new_recipe: false },
+        responseSessionId,
+      );
     } else {
       setReply(data.dadi_reply_text);
-      setSteps(data.recipe_steps);
-      setDishTitle(data.transcript);
+      stepsRef.current = data.recipe_steps || [];
+      setSteps(stepsRef.current);
+      setDishTitle(data.recipe_title || "Today's recipe");
       setNotice("");
-      sessionActiveRef.current = true;
-      if (data.audio_base64) {
-        playDadiAudio(`data:audio/mpeg;base64,${data.audio_base64}`);
+      if (data.is_new_recipe) {
+        stepIndexRef.current = 0;
+        recipeFinishedRef.current = false;
+        stepAudioIndexRef.current = null;
+        setCurrentStepIndex(0);
       }
+      playReply(data, responseSessionId);
     }
   }
 
@@ -324,16 +564,20 @@ export default function CoverView({
     if (!navigator.onLine) {
       pendingTurnsRef.current.enqueue(payload);
       setNotice("Connection lost. Your recording is saved in memory and will send when you reconnect.");
+      setVoiceState(stepsRef.current.length ? "PAUSED" : "IDLE");
       return;
     }
     setBusy(true);
+    setVoiceState("THINKING");
     setNotice("");
     try {
       const data = await sendAudioTurn(payload);
       showAudioTurn(data, payload.session_id);
     } catch (error) {
       console.error("Could not send audio turn.", error);
+      stopDadiAudio();
       if (payload.session_id !== activeSessionIdRef.current) return;
+      setVoiceState(stepsRef.current.length ? "PAUSED" : "IDLE");
       if (!navigator.onLine) {
         pendingTurnsRef.current.enqueue(payload);
         setNotice("Connection lost. Your recording is saved in memory and will send when you reconnect.");
@@ -343,6 +587,7 @@ export default function CoverView({
     } finally {
       window.clearTimeout(fillerTimerRef.current);
       setBusy(false);
+      if (playbackStateRef.current === "THINKING") setVoiceState("IDLE");
     }
   }
 
@@ -351,12 +596,19 @@ export default function CoverView({
       captureRef.current?.stop();
       return;
     }
+    if (busy) return;
     try {
-      const capture = await startMicCapture();
+      window.clearTimeout(resumeTimerRef.current);
+      if (playbackStateRef.current === "PLAYING_RECIPE") pauseRecipe();
+      else if (playbackStateRef.current === "SPEAKING_REPLY") pauseDadiAudio();
+      recipeAudioRef.current?.pause();
+      stopDadiAudio();
+      setVoiceState("LISTENING");
+      const capture = await startMicCapture({ silenceMs: 1300 });
       captureRef.current = capture;
       discardRecordingRef.current = false;
       setListening(true);
-      setNotice("Listening… recording stops after 1.2 seconds of silence.");
+      setNotice("Listening… recording stops after 1.3 seconds of silence.");
       capture.finished.then(async (recording) => {
         captureRef.current = null;
         setListening(false);
@@ -365,18 +617,22 @@ export default function CoverView({
           return;
         }
         if (!recording.speechDetected || !recording.blob.size) {
+          setVoiceState(stepsRef.current.length ? "PAUSED" : "IDLE");
           setNotice("No speech detected. Try again or type your recipe request.");
           return;
         }
+        setVoiceState("THINKING");
         await submitAudioTurn(recording);
       }).catch((error) => {
         captureRef.current = null;
         setListening(false);
+        setVoiceState(stepsRef.current.length ? "PAUSED" : "IDLE");
         console.error("Microphone recording failed.", error);
         onMicrophoneUnavailable?.();
         setNotice("Microphone isn't available. Choose a recipe suggestion below or type your request.");
       });
     } catch (error) {
+      setVoiceState(stepsRef.current.length ? "PAUSED" : "IDLE");
       console.error("Microphone access failed.", error);
       onMicrophoneUnavailable?.();
       setNotice("Microphone isn't available. Choose a recipe suggestion below or type your request.");
@@ -390,16 +646,26 @@ export default function CoverView({
     discardRecordingRef.current = true;
     pendingTurnsRef.current.clear();
     window.clearTimeout(fillerTimerRef.current);
+    window.clearTimeout(stepAdvanceTimerRef.current);
+    window.clearTimeout(resumeTimerRef.current);
+    narrationRunRef.current += 1;
     stopDadiAudio();
+    recipeAudioRef.current?.pause();
     clearLegacySessionId();
-    sessionActiveRef.current = false;
     setSessionId(nextSessionId);
     setReply("");
     setSteps([]);
+    stepsRef.current = [];
     setDishTitle("");
     setText("");
     setBusy(false);
     setListening(false);
+    setCurrentStepIndex(0);
+    stepIndexRef.current = 0;
+    recipeFinishedRef.current = false;
+    stepAudioIndexRef.current = null;
+    setResumeAvailable(false);
+    setVoiceState("IDLE");
     setLocation(null);
     setLocationConsented(false);
     setSettingsOpen(false);
@@ -476,11 +742,19 @@ export default function CoverView({
           <button
             type="button"
             onClick={toggleMic}
+            disabled={busy && !listening}
             className={`flex w-full items-center justify-center gap-3 rounded-2xl px-6 py-5 text-lg font-semibold text-white shadow-sm transition hover:-translate-y-0.5 ${listening ? "animate-pulse bg-[#9B5B36]" : "bg-terracotta hover:bg-[#C65D20]"}`}
           >
             <span aria-hidden="true">{listening ? "Ⅱ" : "🎙️"}</span>
-            {listening ? "Finish talking to Dadi" : "Talk to Dadi"}
+            {listening ? "Stop listening" : "Ask Dadi"}
           </button>
+          <p className="mt-2 text-center text-xs text-stone-500" aria-live="polite">
+            {playbackState === "LISTENING" && "Listening"}
+            {playbackState === "THINKING" && "Dadi is thinking"}
+            {playbackState === "SPEAKING_REPLY" && "Dadi is replying"}
+            {playbackState === "PLAYING_RECIPE" && `Narrating step ${currentStepIndex + 1}`}
+            {playbackState === "PAUSED" && `Recipe paused at step ${currentStepIndex + 1}`}
+          </p>
           <p className="mt-3 text-center text-xs text-stone-500">Or type a recipe question below</p>
           <form onSubmit={(event) => { event.preventDefault(); submitTurn(); }} className="mt-5">
             <label htmlFor="recipe-request" className="sr-only">What would you like to cook?</label>
@@ -515,7 +789,54 @@ export default function CoverView({
               <h2 className="mt-2 font-serif text-2xl font-semibold">{dishTitle || "Today's recipe"}</h2>
             </div>
             {reply && <p className="mt-5 leading-7 text-stone-700">{reply}</p>}
-            {steps.length > 0 && <ol className="mt-4 list-inside list-decimal space-y-2 text-stone-700">{steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol>}
+            {steps.length > 0 && (
+              <>
+                <div className="mt-5 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (playbackStateRef.current === "PLAYING_RECIPE") pauseRecipe();
+                      else {
+                        stopDadiAudio();
+                        startRecipe();
+                      }
+                    }}
+                    className="rounded-xl bg-terracotta px-5 py-3 font-semibold text-white transition hover:bg-[#C65D20]"
+                  >
+                    {playbackState === "PLAYING_RECIPE"
+                      ? "Pause Recipe"
+                      : playbackState === "PAUSED" || resumeAvailable
+                        ? `Resume Recipe (Step ${currentStepIndex + 1})`
+                        : "Play Recipe"}
+                  </button>
+                  {resumeAvailable && playbackState !== "PLAYING_RECIPE" && (
+                    <span className="text-sm text-stone-600">Paused at step {currentStepIndex + 1}</span>
+                  )}
+                </div>
+                <ol className="mt-4 space-y-2">
+                  {steps.map((step, index) => (
+                    <li key={`${index}-${step}`}>
+                      <button
+                        type="button"
+                        aria-current={currentStepIndex === index && playbackState === "PLAYING_RECIPE" ? "step" : undefined}
+                        onClick={() => {
+                          stopDadiAudio();
+                          startRecipe(index);
+                        }}
+                        className={`w-full rounded-xl px-3 py-3 text-left leading-6 transition ${
+                          currentStepIndex === index && playbackState === "PLAYING_RECIPE"
+                            ? "bg-white font-semibold text-[#8D4B2D] ring-2 ring-[#C97A50]/60"
+                            : "text-stone-700 hover:bg-white/70"
+                        }`}
+                      >
+                        <span className="mr-2 font-semibold text-terracotta">Step {index + 1}.</span>
+                        {step}
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              </>
+            )}
           </section>
         )}
 
@@ -542,6 +863,7 @@ export default function CoverView({
         </div>
       )}
       <audio ref={audioRef} hidden />
+      <audio ref={recipeAudioRef} hidden />
       <TapFallback
         open={fallbackOpen}
         onSelect={(phrase) => {

@@ -12,7 +12,10 @@ TURN_RESPONSE_KEYS = {
     "session_id",
     "dadi_reply_text",
     "audio_base64",
+    "recipe_title",
     "recipe_steps",
+    "is_noisy_reprompt",
+    "is_new_recipe",
 }
 
 
@@ -26,11 +29,17 @@ async def run_smoke_check() -> None:
         health = requests.get(f"{HTTP_BASE}/api/health", timeout=5)
         health.raise_for_status()
         assert health.json()["status"] == "ok"
+        assert isinstance(health.json()["active_ram_sessions"], int)
+
+        fillers = requests.get(f"{HTTP_BASE}/api/cached-fillers", timeout=5)
+        fillers.raise_for_status()
+        assert set(fillers.json()) == {"filler_tadka", "noisy_cooker"}
 
         openapi = requests.get(f"{HTTP_BASE}/openapi.json", timeout=5)
         openapi.raise_for_status()
         audio_turn_schema = openapi.json()["paths"]["/api/audio-turn"]["post"]
         assert "multipart/form-data" in audio_turn_schema["requestBody"]["content"]
+        assert "/api/speak" in openapi.json()["paths"]
 
         expected_states = (
             ("he won't eat without jeera", "CHECK_IN"),
@@ -62,10 +71,9 @@ async def run_smoke_check() -> None:
         wipe_response.raise_for_status()
         assert wipe_response.json()["status"] == "wiped"
         wipe_event = json.loads(await asyncio.wait_for(websocket.recv(), timeout=5))
-        assert wipe_event == {
-            "event": "SESSION_WIPED",
-            "session_id": session_id,
-        }
+        assert wipe_event["event"] == "SESSION_WIPED"
+        assert wipe_event["event_type"] == "SESSION_WIPED"
+        assert wipe_event["session_id"] == session_id
 
     print("Smoke check passed: API root, health, multipart contract, four states, response contract, and wipe.")
 

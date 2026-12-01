@@ -1,0 +1,40 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      USE_MOCK_MODE: ${USE_MOCK_MODE:-true}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_COVER_MODEL: ${GROQ_COVER_MODEL:-openai/gpt-oss-120b}
+      GROQ_DECODER_MODEL: ${GROQ_DECODER_MODEL:-openai/gpt-oss-20b}
+      CORS_ORIGINS: "http://localhost:${WEB_PORT:-5173},http://127.0.0.1:${WEB_PORT:-5173}"
+      FRONTEND_ORIGIN: "http://localhost:${WEB_PORT:-5173}"
+      PYTHONIOENCODING: utf-8
+    ports:
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: "http://localhost:${API_PORT:-8000}"
+        VITE_WS_URL: "ws://localhost:${API_PORT:-8000}/ws/ngo"
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-5173}:5173"
+    restart: unless-stopped

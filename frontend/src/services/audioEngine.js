@@ -1,6 +1,8 @@
 const FRAME_INTERVAL_MS = 50;
-const PAUSE_LIMIT_MS = 600;
-const DEFAULT_NOISE_FLOOR = 0.015;
+const PAUSE_MIN_MS = 150;
+const PAUSE_MAX_MS = 450;
+const DEFAULT_NOISE_FLOOR = 0.035;
+const SILENCE_THRESHOLD = 0.02;
 
 let activeCapture;
 let dadiAudioElement;
@@ -9,11 +11,23 @@ export function registerDadiAudioElement(element) {
   dadiAudioElement = element;
 }
 
+export function composeSpokenResponse(replyText, recipeSteps = []) {
+  const steps = recipeSteps.map((step, index) => `Step ${index + 1}: ${step}`);
+  return [replyText, ...steps].filter(Boolean).join(" ");
+}
+
 export function stopDadiAudio() {
   if (dadiAudioElement) {
     dadiAudioElement.pause();
     dadiAudioElement.currentTime = 0;
   }
+  if (typeof window !== "undefined" && window.speechSynthesis) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+export function pauseDadiAudio() {
+  if (dadiAudioElement) dadiAudioElement.pause();
   if (typeof window !== "undefined" && window.speechSynthesis) {
     window.speechSynthesis.cancel();
   }
@@ -35,6 +49,7 @@ export function calculateStressMetrics(
     return {
       rmsJitter: 0,
       pauseRatio: 0,
+      wordsPerSec: 0,
       speakingPaceWpm: 0,
       stressScore: 0,
     };
@@ -45,7 +60,13 @@ export function calculateStressMetrics(
     .filter((index) => index >= 0);
 
   if (!activeFrames.length) {
-    return { rmsJitter: 0, pauseRatio: 0, speakingPaceWpm: 0, stressScore: 0 };
+    return {
+      rmsJitter: 0,
+      pauseRatio: 0,
+      wordsPerSec: 0,
+      speakingPaceWpm: 0,
+      stressScore: 0,
+    };
   }
 
   const activeLoudness = activeFrames.map((frame) => frameLoudness[frame]);
@@ -58,39 +79,51 @@ export function calculateStressMetrics(
   const firstActive = activeFrames[0];
   const lastActive = activeFrames[activeFrames.length - 1];
   const spanFrames = lastActive - firstActive + 1;
-  const maxPauseFrames = Math.floor(PAUSE_LIMIT_MS / FRAME_INTERVAL_MS);
+  const minPauseFrames = Math.ceil(PAUSE_MIN_MS / FRAME_INTERVAL_MS);
+  const maxPauseFrames = Math.floor(PAUSE_MAX_MS / FRAME_INTERVAL_MS);
   let internalPauseFrames = 0;
   let index = firstActive + 1;
   while (index < lastActive) {
-    if (frameLoudness[index] >= DEFAULT_NOISE_FLOOR) {
+    if (frameLoudness[index] >= SILENCE_THRESHOLD) {
       index += 1;
       continue;
     }
     const pauseStart = index;
-    while (index <= lastActive && frameLoudness[index] < DEFAULT_NOISE_FLOOR) {
+    while (index <= lastActive && frameLoudness[index] < SILENCE_THRESHOLD) {
       index += 1;
     }
     const pauseLength = index - pauseStart;
-    if (pauseLength <= maxPauseFrames && index <= lastActive) {
+    if (
+      pauseLength >= minPauseFrames
+      && pauseLength <= maxPauseFrames
+      && index <= lastActive
+    ) {
       internalPauseFrames += pauseLength;
     }
   }
 
   const pauseRatio = internalPauseFrames / spanFrames;
   const speakingDuration = durationSeconds * spanFrames / frameLoudness.length;
-  const speakingPaceWpm = Number.isInteger(wordCount) && wordCount > 0
-    ? wordCount / speakingDuration * 60
+  const wordsPerSec = Number.isInteger(wordCount) && wordCount > 0
+    ? wordCount / speakingDuration
     : 0;
+  const speakingPaceWpm = wordsPerSec * 60;
   const jitterScore = Math.min(100, rmsJitter * 500);
   const pauseScore = Math.min(100, pauseRatio * 250);
-  const paceScore = speakingPaceWpm
-    ? Math.min(100, Math.abs(speakingPaceWpm - 125) * 0.45)
+  const paceScore = wordsPerSec
+    ? Math.min(100, Math.abs(wordsPerSec - 2.4) * 30)
     : 0;
-  const stressScore = Math.round(speakingPaceWpm
+  const stressScore = wordsPerSec
     ? jitterScore * 0.4 + pauseScore * 0.3 + paceScore * 0.3
-    : (jitterScore * 0.4 + pauseScore * 0.3) / 0.7);
+    : (jitterScore * 0.4 + pauseScore * 0.3) / 0.7;
 
-  return { rmsJitter, pauseRatio, speakingPaceWpm, stressScore };
+  return {
+    rmsJitter,
+    pauseRatio,
+    wordsPerSec,
+    speakingPaceWpm,
+    stressScore: Math.round(stressScore),
+  };
 }
 
 export function getStressScore(frameLoudness, durationSeconds = 1, wordCount = null) {
@@ -100,7 +133,7 @@ export function getStressScore(frameLoudness, durationSeconds = 1, wordCount = n
 export async function startMicCapture({
   onSpeech,
   noiseFloor = DEFAULT_NOISE_FLOOR,
-  silenceMs = 1200,
+  silenceMs = 1300,
   maxDurationMs = 30000,
 } = {}) {
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -111,7 +144,7 @@ export async function startMicCapture({
   }
 
   await stopMicCapture();
-  stopDadiAudio();
+  pauseDadiAudio();
 
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   let audioContext;
@@ -128,7 +161,7 @@ export async function startMicCapture({
     const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
     const chunks = [];
     const frameLoudness = [];
-    const samples = new Float32Array(analyser.fftSize);
+    const samples = new Uint8Array(analyser.fftSize);
     const startedAt = performance.now();
     let speechDetected = false;
     let silenceStartedAt = null;
@@ -186,9 +219,12 @@ export async function startMicCapture({
     recorder.start(250);
     activeCapture = controller;
     intervalId = window.setInterval(() => {
-      analyser.getFloatTimeDomainData(samples);
+      analyser.getByteTimeDomainData(samples);
       let energy = 0;
-      for (const sample of samples) energy += sample * sample;
+      for (const sample of samples) {
+        const normalized = (sample - 128) / 128;
+        energy += normalized * normalized;
+      }
       const loudness = Math.sqrt(energy / samples.length);
       frameLoudness.push(loudness);
 
@@ -196,13 +232,14 @@ export async function startMicCapture({
       if (loudness >= noiseFloor) {
         if (!speechDetected) {
           speechDetected = true;
-          stopDadiAudio();
           onSpeech?.();
         }
         silenceStartedAt = null;
-      } else if (speechDetected) {
+      } else if (speechDetected && loudness < SILENCE_THRESHOLD) {
         silenceStartedAt ??= now;
         if (now - silenceStartedAt >= silenceMs) controller.stop();
+      } else if (speechDetected) {
+        silenceStartedAt = null;
       }
 
       if (now - startedAt >= maxDurationMs) controller.stop();
